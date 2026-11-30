@@ -115,7 +115,25 @@ func newHandler(fn func(a, b uintptr) uintptr) uintptr {
 type environment struct {
 	ptr     uintptr
 	version string
+	env10   uintptr // ICoreWebView2Environment10 (named profiles), 0 on old runtimes
 }
+
+// IID_ICoreWebView2Environment10.
+var iidEnvironment10 = windows.GUID{Data1: 0xee0eb9df, Data2: 0x6f12, Data3: 0x46ce,
+	Data4: [8]byte{0xb5, 0x3f, 0x3f, 0x47, 0xb9, 0xc9, 0x28, 0xe0}}
+
+// comQuery is IUnknown::QueryInterface; 0 when obj does not implement iid.
+func comQuery(obj uintptr, iid *windows.GUID) uintptr {
+	var out uintptr
+	if comCall(obj, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out))) != 0 {
+		return 0
+	}
+	return out
+}
+
+// profiles reports whether WebViews can get their own profile, so that two
+// accounts of one service stay signed in separately.
+func (e *environment) profiles() bool { return e != nil && e.env10 != 0 }
 
 // createEnvironment starts the WebView2 browser process for dataDir and calls
 // done on the UI thread when it is ready (or with err != 0 on failure).
@@ -128,6 +146,7 @@ func createEnvironment(dataDir string, done func(env *environment, hr uintptr)) 
 		comAddRef(envPtr)
 		env := &environment{ptr: envPtr}
 		env.version = comGetString(envPtr, 5) // get_BrowserVersionString
+		env.env10 = comQuery(envPtr, &iidEnvironment10)
 		done(env, 0)
 		return 0
 	})
@@ -142,9 +161,12 @@ func createEnvironment(dataDir string, done func(env *environment, hr uintptr)) 
 }
 
 // createController creates a WebView inside parent and calls done when ready.
-func (e *environment) createController(parent uintptr, done func(wv *webView)) {
+// profile names the WebView2 profile (its own cookies and storage); "" is the
+// default profile.
+func (e *environment) createController(parent uintptr, profile string, done func(wv *webView)) {
 	h := newHandler(func(hr, ctrl uintptr) uintptr {
 		if hr != 0 || ctrl == 0 {
+			debugLog("webview: create failed, hr=" + itoa(int64(hr)) + " profile=" + profile)
 			done(nil)
 			return 0
 		}
@@ -153,6 +175,19 @@ func (e *environment) createController(parent uintptr, done func(wv *webView)) {
 		done(&webView{ctrl: ctrl, core: core, host: parent})
 		return 0
 	})
+	if profile != "" && e.env10 != 0 {
+		var opts uintptr
+		// ICoreWebView2Environment10::CreateCoreWebView2ControllerOptions
+		if comCall(e.env10, 20, uintptr(unsafe.Pointer(&opts))) == 0 && opts != 0 {
+			comCall(opts, 4, utf16ptr(profile))         // ICoreWebView2ControllerOptions::put_ProfileName
+			hr := comCall(e.env10, 21, parent, opts, h) // CreateCoreWebView2ControllerWithOptions
+			comRelease(opts)
+			if hr == 0 {
+				return
+			}
+			debugLog("profile: " + profile + " could not be created, hr=" + itoa(int64(hr)))
+		}
+	}
 	comCall(e.ptr, 3, parent, h) // CreateCoreWebView2Controller
 }
 
@@ -417,15 +452,23 @@ func (w *webView) OnDownload(fn func(path string, finish func(newPath string, ca
 	})
 }
 
-// OnContextMenu removes browser-only entries (Back, Reload, Save as, Print…)
-// from the default context menu, keeping editing commands like Copy/Paste.
-func (w *webView) OnContextMenu(remove map[string]bool) {
+// OnContextMenu keeps only the entries fn accepts (by WebView2's item name,
+// e.g. "copy", "copyImage", "copyLinkLocation"). link is the link under the
+// pointer, "" when there is none.
+func (w *webView) OnContextMenu(keep func(name, link string) bool) {
 	w.on(100, func(_, args uintptr) { // ICoreWebView2_11::add_ContextMenuRequested
 		items := comGetPtr(args, 3) // get_MenuItems
 		if items == 0 {
 			return
 		}
 		defer comRelease(items)
+		link := ""
+		if target := comGetPtr(args, 4); target != 0 { // get_ContextMenuTarget
+			if comGetInt(target, 8) != 0 { // get_HasLinkUri
+				link = comGetString(target, 9) // get_LinkUri
+			}
+			comRelease(target)
+		}
 		var count uint32
 		comCall(items, 3, uintptr(unsafe.Pointer(&count)))
 		if count > 200 {
@@ -438,12 +481,12 @@ func (w *webView) OnContextMenu(remove map[string]bool) {
 				continue
 			}
 			name := comGetString(item, 3)
-			kind := comGetInt(item, 8)
+			isSep := comGetInt(item, 8) == 3 // COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR
 			comRelease(item)
-			if remove[name] {
+			if !isSep && !keep(name, link) {
+				debugLog("menu: removed " + name)
 				comCall(items, 5, uintptr(i)) // RemoveValueAtIndex
 			}
-			_ = kind
 		}
 		// Tidy separators: drop leading, trailing and doubled ones.
 		comCall(items, 3, uintptr(unsafe.Pointer(&count)))

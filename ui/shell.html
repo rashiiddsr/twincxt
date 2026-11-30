@@ -163,7 +163,7 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
 .side {
   grid-row: 1 / 3;
   display: grid;
-  grid-template-rows: var(--strip-h) 1fr var(--foot-h);
+  grid-template-rows: var(--strip-h) minmax(0, 1fr) auto;
   border-right: 1px solid var(--side-line);
   min-height: 0;
 }
@@ -172,25 +172,27 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
 /* macOS: the traffic lights sit in this corner. */
 :root[data-platform="mac"] .mark svg { display: none; }
 
+/* One row per account (1 to 5), each the same height. */
 .halves {
   position: relative;
   display: grid;
-  grid-template-rows: 1fr 1fr;
+  grid-template-rows: repeat(var(--n, 1), minmax(0, 1fr));
   min-height: 0;
   border-top: 1px solid var(--side-line);
   border-bottom: 1px solid var(--side-line);
 }
-/* Signature: one colour block that slides to the live half. */
+.halves.empty { border-bottom: 0; }
+/* Signature: one colour block that slides to the live account. */
 .live {
   position: absolute;
   left: 0; right: 0; top: 0;
-  height: 50%;
-  background: var(--wa);
-  transition: transform .38s var(--ease), background-color .38s var(--ease), opacity .2s;
+  height: calc(100% / var(--n, 1));
+  transform: translateY(calc(var(--i, 0) * 100%));
+  background: var(--live, var(--wa));
+  transition: transform .38s var(--ease), height .38s var(--ease), background-color .38s var(--ease), opacity .2s;
   pointer-events: none;
 }
-.app[data-active="tg"] .live { transform: translateY(100%); background: var(--tg); }
-.app.settings-open .live { opacity: 0; }
+.app.settings-open .live, .halves.empty .live, .halves.none .live { opacity: 0; }
 
 .half {
   --c: var(--wa);
@@ -200,23 +202,36 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   align-items: center;
   justify-content: center;
   gap: 8px;
+  min-height: 0;
   color: var(--text-2);
   transition: color .25s var(--ease), background-color .15s;
 }
-.half[data-svc="tg"] { --c: var(--tg); border-top: 1px solid var(--side-line); }
+.half[data-type="tg"] { --c: var(--tg); }
+.half + .half { border-top: 1px solid var(--side-line); }
 .half:hover { background: var(--side-hover); }
 .half[aria-current="page"] { color: #FFFFFF; }
 .half[aria-current="page"]:hover { background: transparent; }
-.half > svg { width: 28px; height: 28px; display: block; position: relative; }
+.half > svg { width: 28px; height: 28px; display: block; position: relative; flex: none; }
 .half:not([aria-current="page"]) > svg { color: var(--c); }
+/* Four or five accounts in a short window: smaller icons, the name stays. */
+@media (max-height: 760px) {
+  .halves.many .half { gap: 4px; }
+  .halves.many .half > svg { width: 24px; height: 24px; }
+  .halves.many .count { top: calc(50% - 30px); }
+}
+.app.no-account .zoom { display: none; }
 .half-name {
   position: relative;
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font: 600 11px/14px var(--font-small);
   letter-spacing: .01em;
 }
 .count {
   position: absolute;
-  top: 12px;
+  top: calc(50% - 34px); /* by the icon, however tall the row */
   right: 10px;
   min-width: 20px;
   height: 18px;
@@ -230,18 +245,11 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
 }
 .half[aria-current="page"] .count { background: #FFFFFF; color: #1A1A1A; }
 .count:empty { display: none; }
-.half.loading .half-name::after {
-  content: "";
-  position: absolute;
-  left: 50%; bottom: -8px;
-  width: 4px; height: 4px; margin-left: -2px;
-  border-radius: 2px;
-  background: currentColor;
-  animation: blink 1s ease-in-out infinite;
-}
-@keyframes blink { 50% { opacity: .2; } }
+.half.loading > svg { animation: blink 1s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: .3; } }
 
-.foot { display: grid; place-items: center; background: var(--side); }
+.foot { display: grid; justify-items: center; align-content: center; gap: 2px; padding: 14px 0; background: var(--side); }
+.foot button[hidden] { display: none; }
 .icon-btn {
   position: relative;
   width: 40px; height: 36px;
@@ -471,10 +479,46 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
 :root[data-theme="dark"] .sheet-msg { color: #FF99A4; }
 .sheet-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 
-/* Sidebar foot: a lock button above the gear once the app lock is on. */
-.foot { gap: 2px; align-content: center; }
-.app.lock-on .side { grid-template-rows: var(--strip-h) 1fr calc(var(--foot-h) + 38px); }
-.foot #lockBtn[hidden] { display: none; }
+/* ---------- accounts ---------- */
+.empty-state { position: absolute; inset: 0; display: grid; place-items: center; background: var(--page); }
+.empty-state[hidden] { display: none; }
+.empty-box { display: grid; justify-items: center; gap: 12px; text-align: center; max-width: 360px; }
+.empty-box svg.mark-big { width: 44px; height: 44px; margin-bottom: 4px; }
+.empty-box h2 { margin: 0; font: 600 20px/28px var(--font-display); }
+.empty-box p { margin: 0; color: var(--text-2); font-size: 13px; line-height: 19px; }
+.empty-actions { display: flex; gap: 8px; margin-top: 6px; }
+.btn .svc-ico, .pick .svc-ico { width: 16px; height: 16px; display: inline-block; vertical-align: -3px; margin-right: 6px; }
+
+.group-head { display: flex; align-items: baseline; justify-content: space-between; }
+.group-head .group-title { flex: 1; }
+.group-count { font-size: 12px; color: var(--text-2); }
+.acc-list { display: grid; gap: 8px; }
+.acc-list:empty { display: none; }
+.card.acc-head { width: 100%; text-align: left; }
+.card.acc-head:hover, .card.add-card:hover { background: var(--card-hover); }
+.acc-head .chev { width: 16px; height: 16px; color: var(--text-2); transition: transform .2s var(--ease); }
+.acc-head[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.cards.acc .card[data-row] { padding-left: 52px; }
+.cards.acc .card[data-row][hidden] { display: none; }
+.card.add-card { width: 100%; text-align: left; margin-top: 8px; }
+.card.add-card[hidden] { display: none; }
+.card .actions { flex: 1; display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.btn.icon:disabled { opacity: .35; }
+.card .actions .spacer { flex: 1; }
+.btn.icon { width: 32px; padding: 0; display: inline-grid; place-items: center; }
+.btn.icon svg.i { width: 14px; height: 14px; }
+.field { width: 220px; height: 32px; padding: 0 10px; border-radius: var(--control-radius); border: 1px solid var(--stroke-strong); background: var(--control); color: var(--text); font: 14px/1 var(--font); user-select: text; -webkit-user-select: text; }
+.field:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.field::placeholder { color: var(--text-2); }
+.sheet .field { width: 100%; }
+
+/* Add-account dialog: two large choices. */
+.pick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pick button { height: 64px; border-radius: 8px; border: 1px solid var(--stroke-strong); background: var(--control); display: flex; align-items: center; justify-content: center; gap: 8px; font-weight: 600; }
+.pick button .svc-ico { width: 22px; height: 22px; margin: 0; }
+.pick button:hover:not(:disabled) { background: var(--card-hover); }
+.pick button[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.pick button:disabled { opacity: .45; }
 
 /* Invisible band along the top edge: drag it to resize the frameless window (Windows). */
 .top-resize { position: fixed; top: 0; left: 0; right: 138px; height: 4px; cursor: ns-resize; z-index: 10; }
@@ -516,11 +560,15 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   <symbol id="i-avatar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18.2c1.2-2 3-3 5.5-3s4.3 1 5.5 3"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.8"/><path d="m4 17 5-5 4 4 2.5-2.5L20 18"/></symbol>
   <symbol id="i-auto" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></symbol>
+  <symbol id="i-up" viewBox="0 0 16 16"><path d="m4 10 4-4 4 4"/></symbol>
+  <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-cam" viewBox="0 0 24 24"><rect x="3" y="6.5" width="12.5" height="11" rx="2"/><path d="m15.5 10.5 5-3v9l-5-3"/><path d="M3 3l18 18"/></symbol>
 </svg>
-<div class="app" id="app" data-active="wa">
+<div class="app" id="app">
   <div class="top-resize" id="topResize" aria-hidden="true"></div>
 
-  <nav class="side" aria-label="Services">
+  <nav class="side" aria-label="Accounts">
     <div class="mark drag-area" title="Twincxt">
       <svg viewBox="0 0 20 20" aria-hidden="true">
         <path fill="var(--wa)" d="M4.4 1.6h7.4a3 3 0 0 1 0 6H5.9l-3 1.9.6-2.1a3 3 0 0 1 .9-5.8Z"/>
@@ -528,21 +576,13 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
       </svg>
     </div>
 
-    <div class="halves">
+    <!-- One button per account, built by the script below. -->
+    <div class="halves" id="tabs">
       <div class="live" aria-hidden="true"></div>
-      <button class="half" data-svc="wa">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ico-wa"/></svg>
-        <span class="half-name">WhatsApp</span>
-        <span class="count" data-count="wa"></span>
-      </button>
-      <button class="half" data-svc="tg">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ico-tg"/></svg>
-        <span class="half-name">Telegram</span>
-        <span class="count" data-count="tg"></span>
-      </button>
     </div>
 
     <div class="foot">
+      <button class="icon-btn" id="addBtn" title="Add account"><svg class="i" aria-hidden="true"><use href="#i-add"/></svg></button>
       <button class="icon-btn" id="lockBtn" hidden><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg></button>
       <button class="icon-btn" id="settingsBtn" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-gear"/></svg></button>
     </div>
@@ -564,8 +604,23 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   </header>
 
   <main class="content">
-    <!-- The native host places the WhatsApp / Telegram views over this area. -->
-    <div class="view" id="serviceView"></div>
+    <!-- The native host places the account views over this area. -->
+    <div class="view" id="serviceView">
+      <div class="empty-state" id="emptyState" hidden>
+        <div class="empty-box">
+          <svg class="mark-big" viewBox="0 0 20 20" aria-hidden="true">
+            <path fill="var(--wa)" d="M4.4 1.6h7.4a3 3 0 0 1 0 6H5.9l-3 1.9.6-2.1a3 3 0 0 1 .9-5.8Z"/>
+            <path fill="var(--tg)" d="M15.6 10.4H8.2a3 3 0 0 0 0 6h5.9l3 1.9-.6-2.1a3 3 0 0 0-.9-5.8Z"/>
+          </svg>
+          <h2>Add an account</h2>
+          <p>Up to five WhatsApp or Telegram accounts, each signed in on its own.</p>
+          <div class="empty-actions">
+            <button class="btn" data-add="wa"><svg class="svc-ico" style="color:var(--wa)" aria-hidden="true"><use href="#ico-wa"/></svg>WhatsApp</button>
+            <button class="btn" data-add="tg"><svg class="svc-ico" style="color:var(--tg)" aria-hidden="true"><use href="#ico-tg"/></svg>Telegram</button>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <section class="view settings" id="settingsView" hidden>
       <div class="settings-inner">
@@ -578,6 +633,17 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
           <button class="btn primary" data-update="install">Update</button>
         </div>
 
+        <div class="group-head">
+          <div class="group-title">Accounts</div>
+          <span class="group-count" id="accCount"></span>
+        </div>
+        <!-- One group per account, built by the script below. -->
+        <div class="acc-list" id="accList"></div>
+        <button class="card add-card" id="addCard">
+          <span class="glyph" aria-hidden="true"><svg class="i"><use href="#i-add"/></svg></span>
+          <div class="card-text"><div class="card-title">Add account</div><div class="card-sub" id="addCardSub"></div></div>
+        </button>
+
         <div class="group-title">Appearance</div>
         <div class="cards">
           <div class="card">
@@ -587,20 +653,6 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
               <button data-value="light">Light</button>
               <button data-value="dark">Dark</button>
               <button data-value="system">System</button>
-            </div>
-          </div>
-          <div class="card">
-            <svg class="svc-ico" style="color:var(--wa)" aria-hidden="true"><use href="#ico-wa"/></svg>
-            <div class="card-text"><div class="card-title">WhatsApp zoom</div></div>
-            <div class="stepper" data-zoom-for="wa">
-              <button data-zoom="-1" title="Zoom out"><svg class="i" aria-hidden="true"><use href="#i-minus"/></svg></button><span class="val"></span><button data-zoom="1" title="Zoom in"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg></button>
-            </div>
-          </div>
-          <div class="card">
-            <svg class="svc-ico" style="color:var(--tg)" aria-hidden="true"><use href="#ico-tg"/></svg>
-            <div class="card-text"><div class="card-title">Telegram zoom</div></div>
-            <div class="stepper" data-zoom-for="tg">
-              <button data-zoom="-1" title="Zoom out"><svg class="i" aria-hidden="true"><use href="#i-minus"/></svg></button><span class="val"></span><button data-zoom="1" title="Zoom in"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg></button>
             </div>
           </div>
         </div>
@@ -634,17 +686,8 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
             <div class="card-text"><div class="card-title" data-text="badge">Badge on taskbar icon</div></div>
             <button class="toggle" role="switch" data-setting="badge"><span class="state"></span><span class="track"></span></button>
           </div>
-          <div class="card">
-            <svg class="svc-ico" style="color:var(--wa)" aria-hidden="true"><use href="#ico-wa"/></svg>
-            <div class="card-text"><div class="card-title">WhatsApp</div></div>
-            <button class="toggle" role="switch" data-setting="notifyWa"><span class="state"></span><span class="track"></span></button>
-          </div>
-          <div class="card">
-            <svg class="svc-ico" style="color:var(--tg)" aria-hidden="true"><use href="#ico-tg"/></svg>
-            <div class="card-text"><div class="card-title">Telegram</div></div>
-            <button class="toggle" role="switch" data-setting="notifyTg"><span class="state"></span><span class="track"></span></button>
-          </div>
         </div>
+        <!-- Per-account switches (notifications, message text, badge) are under Accounts. -->
 
         <div class="group-title">Downloads</div>
         <div class="cards">
@@ -692,6 +735,14 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
             </div>
           </div>
           <div class="card">
+            <span class="glyph" aria-hidden="true"><svg class="i"><use href="#i-cam"/></svg></span>
+            <div class="card-text">
+              <div class="card-title">Turn off camera and microphone when closed</div>
+              <div class="card-sub" data-text="releaseMediaSub">When Twincxt goes to the tray, every account stops using the camera, the microphone and screen sharing.</div>
+            </div>
+            <button class="toggle" role="switch" data-setting="releaseMedia"><span class="state"></span><span class="track"></span></button>
+          </div>
+          <div class="card">
             <span class="glyph" aria-hidden="true"><svg class="i"><use href="#i-msg"/></svg></span>
             <div class="card-text"><div class="card-title">Blur messages</div></div>
             <button class="toggle" role="switch" data-setting="blurMessages"><span class="state"></span><span class="track"></span></button>
@@ -715,26 +766,6 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
             <span class="glyph" aria-hidden="true"><svg class="i"><use href="#i-image"/></svg></span>
             <div class="card-text"><div class="card-title">Blur photos and videos</div></div>
             <button class="toggle" role="switch" data-setting="blurMedia"><span class="state"></span><span class="track"></span></button>
-          </div>
-        </div>
-
-        <div class="group-title">Accounts</div>
-        <div class="cards">
-          <div class="card">
-            <svg class="svc-ico" style="color:var(--wa)" aria-hidden="true"><use href="#ico-wa"/></svg>
-            <div class="card-text"><div class="card-title">WhatsApp</div></div>
-            <button class="btn" data-action="reload:wa">Reload</button>
-            <button class="btn danger" data-action="reset:wa">Sign out</button>
-          </div>
-          <div class="card">
-            <svg class="svc-ico" style="color:var(--tg)" aria-hidden="true"><use href="#ico-tg"/></svg>
-            <div class="card-text"><div class="card-title">Telegram</div></div>
-            <div class="combo" data-choice="telegramVersion" title="Telegram Web version">
-              <button data-value="a">Web A</button>
-              <button data-value="k">Web K</button>
-            </div>
-            <button class="btn" data-action="reload:tg">Reload</button>
-            <button class="btn danger" data-action="reset:tg">Sign out</button>
           </div>
         </div>
 
@@ -779,7 +810,7 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
     </div>
     <div class="lock-box" id="resetBox" hidden>
       <h2>Reset app lock?</h2>
-      <p>This signs you out of WhatsApp and Telegram and turns off the app lock. Scan the QR codes with your phone to sign back in.</p>
+      <p>This signs you out of every account and turns off the app lock. Scan the QR codes with your phone to sign back in.</p>
       <div class="lock-actions">
         <button class="btn" id="resetCancel">Cancel</button>
         <button class="btn armed" id="resetGo">Sign out and reset</button>
@@ -797,7 +828,7 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
       </div>
       <label data-f="new"><span id="newLabel">New PIN</span><input class="pin" type="password" inputmode="numeric" maxlength="8" name="pin"></label>
       <label data-f="confirm"><span id="confirmLabel">Confirm PIN</span><input class="pin" type="password" inputmode="numeric" maxlength="8" name="confirm"></label>
-      <p class="sheet-note" data-f="note">If you forget it, you can reset it by signing out of WhatsApp and Telegram.</p>
+      <p class="sheet-note" data-f="note">If you forget it, you can reset it by signing out of every account.</p>
       <p class="sheet-msg" id="pinMsg"></p>
       <div class="sheet-actions">
         <button type="button" class="btn" id="pinCancel">Cancel</button>
@@ -805,9 +836,52 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
       </div>
     </form>
   </div>
+
+  <div class="sheet-bg" id="addSheet" hidden>
+    <form class="sheet" id="addForm" autocomplete="off">
+      <h3>Add account</h3>
+      <div class="pick" id="addPick">
+        <button type="button" data-type="wa"><svg class="svc-ico" style="color:var(--wa)" aria-hidden="true"><use href="#ico-wa"/></svg>WhatsApp</button>
+        <button type="button" data-type="tg"><svg class="svc-ico" style="color:var(--tg)" aria-hidden="true"><use href="#ico-tg"/></svg>Telegram</button>
+      </div>
+      <label><span>Name (optional)</span><input class="field" name="accname" maxlength="24" placeholder="e.g. Work, Personal" spellcheck="false"></label>
+      <p class="sheet-note" id="addNote" hidden></p>
+      <p class="sheet-msg" id="addMsg"></p>
+      <div class="sheet-actions">
+        <button type="button" class="btn" id="addCancel">Cancel</button>
+        <button class="btn primary" id="addOk">Add</button>
+      </div>
+    </form>
+  </div>
 </div>
 
 <script>
+/*
+ * Host protocol (Windows app.go, Linux desktop/main.js, macOS macos/Sources/App.swift).
+ *
+ * Accounts: 0 to 5, each WhatsApp ("wa") or Telegram ("tg"), each signed in
+ * with its own storage (WebView2 profile / Electron partition / WKWebsiteDataStore).
+ *
+ * Host -> shell (JavaScript calls):
+ *   twincxt.state(patch)     patch of `s` below. accounts: [{ id, type, name, zoom,
+ *                            notify, preview, badge, tgVersion }] in sidebar order;
+ *                            active: account id or ''; multiSession: false when the
+ *                            system cannot keep two accounts of one type apart.
+ *   twincxt.unread(id, n)    twincxt.loading(id, on)    twincxt.strip(bg, fg)
+ *   twincxt.update(u)        twincxt.lockResult(r)      twincxt.focusLock()
+ *
+ * Shell -> host (postMessage of JSON { type, data }):
+ *   ready | select id | settings bool | zoom { svc: id, value }
+ *   account { op: 'add', type, name } | { op: 'remove', id } | { op: 'move', id, dir: -1|1 }
+ *           | { op: 'set', id, key: 'name'|'notify'|'preview'|'badge'|'tgVersion', value }
+ *   action 'reload:<id>' | 'reset:<id>'   (reset = sign out, the account stays)
+ *   set { key, value }   (global settings: theme, autostart, releaseMedia, …)
+ *   lock {…} | download 'choose'|'reset' | update 'check'|'install'|'skip' | window '…' | regions {…}
+ *
+ * Account names: name, else the service name, numbered when several accounts of
+ * one service have no name ("WhatsApp 2" is the second unnamed WhatsApp). Hosts
+ * use the same rule for notifications and the tray.
+ */
 (function () {
   var root = document.documentElement;
   var app = document.getElementById('app');
@@ -816,10 +890,11 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
 
   var s = {
     platform: 'windows', version: '',
-    active: 'wa', settingsOpen: false, maximized: false,
-    theme: 'system', zoom: { wa: 100, tg: 100 }, unread: { wa: 0, tg: 0 },
+    accounts: [], active: '', maxAccounts: 5, multiSession: true,
+    settingsOpen: false, maximized: false,
+    theme: 'system', unread: {}, loading: {},
     autostart: false, startHidden: false, closeAction: 'tray',
-    notifyWa: true, notifyTg: true, badge: true, telegramVersion: 'a',
+    badge: true, releaseMedia: true,
     // Downloads: downloadDir is the folder shown (resolved by the host);
     // downloadCustom says it is not the system's Downloads folder.
     downloadDir: '', downloadCustom: false, downloadAsk: false,
@@ -838,12 +913,38 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   // Words that differ per system.
   var TEXT = {
     windows: { autostart: 'Start with Windows', startHidden: 'Start minimized', keepRunning: 'Keep in tray',
-      badge: 'Badge on taskbar icon', one: 'Alt+1', two: 'Alt+2', settings: 'Ctrl+,' },
+      badge: 'Badge on taskbar icon', key: 'Alt+', settings: 'Ctrl+,',
+      releaseMediaSub: 'When Twincxt goes to the tray, every account stops using the camera, the microphone and screen sharing.' },
     mac: { autostart: 'Open at login', startHidden: 'Start hidden', keepRunning: 'Keep running',
-      badge: 'Badge on Dock icon', one: '⌘1', two: '⌘2', settings: '⌘,' },
+      badge: 'Badge on Dock icon', key: '⌘', settings: '⌘,',
+      releaseMediaSub: 'When the window is closed, every account stops using the camera, the microphone and screen sharing.' },
     linux: { autostart: 'Open at login', startHidden: 'Start minimized', keepRunning: 'Keep in tray',
-      badge: 'Badge on app icon', one: 'Alt+1', two: 'Alt+2', settings: 'Ctrl+,' }
+      badge: 'Badge on app icon', key: 'Alt+', settings: 'Ctrl+,',
+      releaseMediaSub: 'When Twincxt goes to the tray, every account stops using the camera, the microphone and screen sharing.' }
   };
+
+  // ---- accounts -----------------------------------------------------------------
+  function acc(id) {
+    for (var i = 0; i < s.accounts.length; i++) if (s.accounts[i].id === id) return s.accounts[i];
+    return null;
+  }
+  function indexOf(id) {
+    for (var i = 0; i < s.accounts.length; i++) if (s.accounts[i].id === id) return i;
+    return -1;
+  }
+  // The name shown for an account (same rule in every host).
+  function label(a) {
+    if (!a) return '';
+    var name = String(a.name || '').trim();
+    if (name) return name;
+    var same = s.accounts.filter(function (x) { return x.type === a.type && !String(x.name || '').trim(); });
+    var base = NAMES[a.type] || 'Account';
+    return same.length > 1 ? base + ' ' + (same.indexOf(a) + 1) : base;
+  }
+  function countOf(type) { return s.accounts.filter(function (x) { return x.type === type; }).length; }
+  // A second account of a service needs separate storage (macOS 14 or later on a Mac).
+  function canAdd(type) { return s.accounts.length < s.maxAccounts && (s.multiSession || countOf(type) === 0); }
+  function esc(t) { return String(t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
 
   // WebView2 (Windows) or the Electron preload (macOS, Linux).
   var host = (window.chrome && window.chrome.webview) || window.twincxtHost || null;
@@ -893,40 +994,30 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
     var t = TEXT[s.platform] || TEXT.windows;
     root.dataset.theme = isDark() ? 'dark' : 'light';
     root.dataset.platform = s.platform;
-    app.dataset.active = s.active;
+    var cur = acc(s.active);
     app.classList.toggle('settings-open', s.settingsOpen);
     app.classList.toggle('maximized', s.maximized);
+    app.classList.toggle('no-account', !cur);
 
     document.querySelectorAll('[data-text]').forEach(function (el) {
       if (t[el.dataset.text]) el.textContent = t[el.dataset.text];
     });
-    document.querySelector('.half[data-svc="wa"]').title = 'WhatsApp (' + t.one + ')';
-    document.querySelector('.half[data-svc="tg"]').title = 'Telegram (' + t.two + ')';
     document.getElementById('settingsBtn').title = 'Settings (' + t.settings + ')';
-
-    document.querySelectorAll('.half').forEach(function (b) {
-      if (b.dataset.svc === s.active && !s.settingsOpen) b.setAttribute('aria-current', 'page');
-      else b.removeAttribute('aria-current');
-    });
-    ['wa', 'tg'].forEach(function (k) {
-      var n = s.unread[k];
-      document.querySelector('[data-count="' + k + '"]').textContent = n > 99 ? '99+' : (n > 0 ? String(n) : '');
-    });
+    renderTabs(t);
+    renderAccounts();
 
     document.getElementById('serviceView').hidden = s.settingsOpen;
+    document.getElementById('emptyState').hidden = s.accounts.length > 0;
     document.getElementById('settingsView').hidden = !s.settingsOpen;
     document.getElementById('settingsBtn').setAttribute('aria-pressed', String(s.settingsOpen));
     if (s.platform === 'linux') renderGnomeButtons();
     document.getElementById('maxBtn').innerHTML = s.maximized ? '&#xE923;' : '&#xE922;';
     document.getElementById('maxBtn').title = s.maximized ? 'Restore' : 'Maximize';
-    document.getElementById('zoomVal').textContent = s.zoom[s.active] + '%';
-    var n = s.unread[s.active];
+    document.getElementById('zoomVal').textContent = (cur ? cur.zoom : 100) + '%';
+    var n = cur ? (s.unread[cur.id] || 0) : 0;
     document.getElementById('stripCtx').textContent = s.settingsOpen ? 'Settings'
-      : NAMES[s.active] + (n > 0 ? '  ·  ' + n + ' unread' : '');
+      : cur ? label(cur) + (n > 0 ? '  ·  ' + n + ' unread' : '') : '';
 
-    document.querySelectorAll('[data-zoom-for]').forEach(function (z) {
-      z.querySelector('.val').textContent = s.zoom[z.dataset.zoomFor] + '%';
-    });
     document.querySelectorAll('.toggle[data-setting]').forEach(function (b) {
       var on = !!s[b.dataset.setting];
       b.setAttribute('aria-checked', String(on));
@@ -943,7 +1034,120 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
     document.getElementById('downloadPath').title = s.downloadDir || '';
     document.getElementById('downloadReset').hidden = !s.downloadCustom;
     requestAnimationFrame(sendRegions);
-    document.title = s.settingsOpen ? 'Settings - Twincxt' : NAMES[s.active] + ' - Twincxt';
+    document.title = s.settingsOpen ? 'Settings - Twincxt' : cur ? label(cur) + ' - Twincxt' : 'Twincxt';
+  }
+
+  // Sidebar: one button per account; the colour block slides to the live one.
+  var tabsKey = '';
+  function renderTabs(t) {
+    var box = document.getElementById('tabs');
+    var key = s.accounts.map(function (a) { return a.id + ':' + a.type; }).join(',');
+    if (key !== tabsKey) {
+      tabsKey = key;
+      box.querySelectorAll('.half').forEach(function (b) { b.remove(); });
+      s.accounts.forEach(function (a) {
+        var b = document.createElement('button');
+        b.className = 'half';
+        b.dataset.id = a.id;
+        b.dataset.type = a.type;
+        b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ico-' + a.type + '"/></svg>' +
+          '<span class="half-name"></span><span class="count"></span>';
+        box.appendChild(b);
+      });
+    }
+    var n = s.accounts.length, i = indexOf(s.active), cur = acc(s.active);
+    box.style.setProperty('--n', String(Math.max(1, n)));
+    box.style.setProperty('--i', String(Math.max(0, i)));
+    box.style.setProperty('--live', 'var(--' + (cur ? cur.type : 'wa') + ')');
+    box.classList.toggle('empty', n === 0);
+    box.classList.toggle('none', i < 0);
+    box.classList.toggle('many', n >= 4);
+    box.querySelectorAll('.half').forEach(function (b, k) {
+      var a = s.accounts[k], u = s.unread[a.id] || 0;
+      b.querySelector('.half-name').textContent = label(a);
+      b.title = label(a) + (k < 9 ? ' (' + t.key + (k + 1) + ')' : '');
+      if (a.id === s.active && !s.settingsOpen) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+      b.querySelector('.count').textContent = u > 99 ? '99+' : (u > 0 ? String(u) : '');
+      b.classList.toggle('loading', !!s.loading[a.id]);
+    });
+    var add = document.getElementById('addBtn');
+    add.hidden = n >= s.maxAccounts || n === 0;
+  }
+
+  // Settings > Accounts: one group per account, folded to one row until opened.
+  var accKey = '', expanded = {};
+  function accountHTML(a) {
+    var ico = '<svg class="i" aria-hidden="true"><use href="#i-%"/></svg>';
+    function toggle(key) { return '<button class="toggle" role="switch" data-acc-key="' + key + '"><span class="state"></span><span class="track"></span></button>'; }
+    function row(title, sub, control) {
+      return '<div class="card" data-row><div class="card-text"><div class="card-title">' + title + '</div>' +
+        (sub ? '<div class="card-sub">' + sub + '</div>' : '') + '</div>' + control + '</div>';
+    }
+    return '<div class="cards acc" data-acc="' + esc(a.id) + '">' +
+      '<button class="card acc-head" aria-expanded="false">' +
+        '<svg class="svc-ico" style="color:var(--' + a.type + ')" aria-hidden="true"><use href="#ico-' + a.type + '"/></svg>' +
+        '<div class="card-text"><div class="card-title" data-f="label"></div><div class="card-sub" data-f="sum"></div></div>' +
+        '<svg class="i chev" aria-hidden="true"><use href="#i-chev"/></svg>' +
+      '</button>' +
+      row('Name', '', '<input class="field" data-f="name" maxlength="24" spellcheck="false">') +
+      row('Zoom', '', '<div class="stepper"><button data-acc-zoom="-1" title="Zoom out">' + ico.replace('%', 'minus') +
+        '</button><span class="val"></span><button data-acc-zoom="1" title="Zoom in">' + ico.replace('%', 'plus') + '</button></div>') +
+      row('Notifications', '', toggle('notify')) +
+      row('Show message text', 'Off: notifications only say that a message arrived.', toggle('preview')) +
+      row('Count in the unread badge', '', toggle('badge')) +
+      (a.type === 'tg' ? row('Telegram Web version', '', '<div class="combo" data-acc-choice="tgVersion">' +
+        '<button data-value="a">Web A</button><button data-value="k">Web K</button></div>') : '') +
+      '<div class="card" data-row><div class="actions">' +
+        '<button class="btn icon" data-acc-move="-1" title="Move up">' + ico.replace('%', 'up') + '</button>' +
+        '<button class="btn icon" data-acc-move="1" title="Move down">' + ico.replace('%', 'chev') + '</button>' +
+        '<span class="spacer"></span>' +
+        '<button class="btn" data-acc-act="reload">Reload</button>' +
+        '<button class="btn danger" data-acc-act="reset" data-armed="Click again to sign out">Sign out</button>' +
+        '<button class="btn danger" data-acc-act="remove" data-armed="Click again to remove">Remove</button>' +
+      '</div></div>' +
+    '</div>';
+  }
+  function setToggle(b, on) {
+    b.setAttribute('aria-checked', String(!!on));
+    b.querySelector('.state').textContent = on ? 'On' : 'Off';
+  }
+  function renderAccounts() {
+    var list = document.getElementById('accList');
+    var key = s.accounts.map(function (a) { return a.id + ':' + a.type; }).join(',');
+    if (key !== accKey) {
+      accKey = key;
+      list.innerHTML = s.accounts.map(accountHTML).join('');
+    }
+    s.accounts.forEach(function (a, k) {
+      var g = list.querySelector('[data-acc="' + a.id + '"]');
+      if (!g) return;
+      var open = !!expanded[a.id], u = s.unread[a.id] || 0;
+      g.querySelector('.acc-head').setAttribute('aria-expanded', String(open));
+      g.querySelectorAll('[data-row]').forEach(function (r) { r.hidden = !open; });
+      g.querySelector('[data-f="label"]').textContent = label(a);
+      var sum = [NAMES[a.type], (a.zoom || 100) + '%'];
+      if (!a.notify) sum.push('notifications off');
+      if (u > 0) sum.push(u + ' unread');
+      g.querySelector('[data-f="sum"]').textContent = sum.join('  ·  ');
+      var name = g.querySelector('[data-f="name"]');
+      if (document.activeElement !== name) name.value = a.name || '';
+      name.placeholder = NAMES[a.type];
+      g.querySelector('.stepper .val').textContent = (a.zoom || 100) + '%';
+      g.querySelectorAll('.toggle[data-acc-key]').forEach(function (b) { setToggle(b, a[b.dataset.accKey]); });
+      g.querySelectorAll('[data-acc-choice] button').forEach(function (b) {
+        b.setAttribute('aria-pressed', String((a.tgVersion || 'a') === b.dataset.value));
+      });
+      g.querySelector('[data-acc-move="-1"]').disabled = k === 0;
+      g.querySelector('[data-acc-move="1"]').disabled = k === s.accounts.length - 1;
+    });
+    var n = s.accounts.length;
+    document.getElementById('accCount').textContent = n + ' of ' + s.maxAccounts;
+    var card = document.getElementById('addCard');
+    card.hidden = n >= s.maxAccounts;
+    document.getElementById('addCardSub').textContent = n === 0
+      ? 'WhatsApp or Telegram'
+      : (s.maxAccounts - n) + ' more ' + (s.maxAccounts - n === 1 ? 'account' : 'accounts') + ' possible';
   }
 
   var gnomeKey = '';
@@ -1147,35 +1351,158 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   }
 
   function locked() { return !!(s.update && s.update.required); }
-  function select(svc) {
-    if (s.locked) return;
+  function select(id) {
+    if (s.locked || !acc(id)) return;
     if (locked()) { openSettings(true); return; }
-    s.active = svc; s.settingsOpen = false; render(); send('select', svc);
+    s.active = id; s.settingsOpen = false; render(); send('select', id);
   }
-  function other() { return s.active === 'wa' ? 'tg' : 'wa'; }
+  // Ctrl+Tab / Ctrl+Shift+Tab: the next / previous account.
+  function step(dir) {
+    var n = s.accounts.length;
+    if (!n) return;
+    var i = indexOf(s.active);
+    select(s.accounts[((i < 0 ? 0 : i + dir) % n + n) % n].id);
+  }
   function openSettings(on) {
     if (s.locked) return;
     s.settingsOpen = locked() || (on === undefined ? !s.settingsOpen : on);
     render(); send('settings', s.settingsOpen);
   }
-  function zoom(svc, dir) {
-    var i = ZOOMS.indexOf(s.zoom[svc]); if (i < 0) i = 5;
+  function zoom(id, dir) {
+    var a = acc(id);
+    if (!a) return;
+    var i = ZOOMS.indexOf(a.zoom); if (i < 0) i = 5;
     var v = dir === 0 ? 100 : ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + dir))];
-    s.zoom[svc] = v; render(); send('zoom', { svc: svc, value: v });
+    a.zoom = v; render(); send('zoom', { svc: id, value: v });
   }
   function set(key, value) { s[key] = value; render(); send('set', { key: key, value: value }); }
+  function setAcc(id, key, value) {
+    var a = acc(id);
+    if (!a) return;
+    a[key] = value; render(); send('account', { op: 'set', id: id, key: key, value: value });
+  }
+  // Opens an account's settings (right-click on its sidebar button).
+  function showAccount(id) {
+    if (s.locked || !acc(id)) return;
+    expanded = {};
+    expanded[id] = true;
+    openSettings(true);
+    var g = document.querySelector('[data-acc="' + id + '"]');
+    if (g) g.scrollIntoView({ block: 'center' });
+  }
 
-  document.querySelectorAll('.half').forEach(function (b) {
-    b.addEventListener('click', function () { select(b.dataset.svc); });
+  var tabs = document.getElementById('tabs');
+  tabs.addEventListener('click', function (e) {
+    var b = e.target.closest('.half'); if (b) select(b.dataset.id);
+  });
+  tabs.addEventListener('contextmenu', function (e) {
+    var b = e.target.closest('.half'); if (b) showAccount(b.dataset.id);
   });
   document.getElementById('settingsBtn').addEventListener('click', function () { openSettings(); });
   document.querySelector('.zoom').addEventListener('click', function (e) {
     var b = e.target.closest('[data-zoom]'); if (b) zoom(s.active, +b.dataset.zoom);
   });
-  document.querySelectorAll('[data-zoom-for]').forEach(function (z) {
-    z.addEventListener('click', function (e) {
-      var b = e.target.closest('[data-zoom]'); if (b) zoom(z.dataset.zoomFor, +b.dataset.zoom);
+
+  // Buttons that need a second click within 4 s; the label says what the second click does.
+  function armed(b) {
+    if (b.classList.contains('armed')) {
+      clearTimeout(b._timer);
+      b.classList.remove('armed');
+      b.textContent = b._label;
+      return true;
+    }
+    b._label = b.textContent;
+    b.classList.add('armed');
+    b.textContent = b.dataset.armed;
+    b._timer = setTimeout(function () { b.classList.remove('armed'); b.textContent = b._label; }, 4000);
+    return false;
+  }
+  var accList = document.getElementById('accList');
+  accList.addEventListener('click', function (e) {
+    var g = e.target.closest('[data-acc]');
+    if (!g) return;
+    var id = g.dataset.acc, a = acc(id), b;
+    if (!a) return;
+    if ((b = e.target.closest('.acc-head'))) { expanded[id] = !expanded[id]; render(); return; }
+    if ((b = e.target.closest('[data-acc-zoom]'))) { zoom(id, +b.dataset.accZoom); return; }
+    if ((b = e.target.closest('.toggle[data-acc-key]'))) { setAcc(id, b.dataset.accKey, !a[b.dataset.accKey]); return; }
+    if ((b = e.target.closest('[data-acc-choice] button'))) { setAcc(id, 'tgVersion', b.dataset.value); return; }
+    if ((b = e.target.closest('[data-acc-move]'))) {
+      var i = indexOf(id), j = i + (+b.dataset.accMove);
+      if (j < 0 || j >= s.accounts.length) return;
+      s.accounts.splice(j, 0, s.accounts.splice(i, 1)[0]);
+      render();
+      send('account', { op: 'move', id: id, dir: +b.dataset.accMove });
+      return;
+    }
+    if ((b = e.target.closest('[data-acc-act]'))) {
+      var act = b.dataset.accAct;
+      if (act !== 'reload' && !armed(b)) return;
+      if (act === 'remove') { delete expanded[id]; send('account', { op: 'remove', id: id }); return; }
+      send('action', act + ':' + id);
+      var text = b.textContent;
+      b.disabled = true;
+      b.textContent = act === 'reset' ? 'Signing out…' : 'Reloading…';
+      setTimeout(function () { b.disabled = false; b.textContent = text; }, 2500);
+    }
+  });
+  accList.addEventListener('change', function (e) {
+    var input = e.target.closest('[data-f="name"]'), g = e.target.closest('[data-acc]');
+    if (!input || !g) return;
+    var v = input.value.replace(/\s+/g, ' ').trim().slice(0, 24);
+    var a = acc(g.dataset.acc);
+    if (a && v !== (a.name || '')) setAcc(a.id, 'name', v);
+  });
+  accList.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target.matches('[data-f="name"]')) { e.preventDefault(); e.target.blur(); }
+  });
+
+  // ---- add account ---------------------------------------------------------------
+  var addType = '';
+  function renderAdd() {
+    var blocked = false;
+    document.querySelectorAll('#addPick button').forEach(function (b) {
+      var ok = canAdd(b.dataset.type);
+      if (!ok && s.accounts.length < s.maxAccounts) blocked = true;
+      b.disabled = !ok;
+      b.setAttribute('aria-pressed', String(b.dataset.type === addType));
     });
+    var note = document.getElementById('addNote');
+    note.hidden = !blocked;
+    note.textContent = 'A second account of the same service needs macOS 14 or later.';
+  }
+  function openAdd(type) {
+    if (s.locked || s.accounts.length >= s.maxAccounts) return;
+    if (locked()) { openSettings(true); return; }
+    // Account pages cover the content area; the settings page moves them aside.
+    if (s.accounts.length && !s.settingsOpen) openSettings(true);
+    var f = document.getElementById('addForm');
+    f.reset();
+    addType = type && canAdd(type) ? type : canAdd('wa') ? 'wa' : canAdd('tg') ? 'tg' : '';
+    document.getElementById('addMsg').textContent = '';
+    renderAdd();
+    document.getElementById('addSheet').hidden = false;
+    setTimeout(function () { f.accname.focus(); }, 0);
+  }
+  function closeAdd() { document.getElementById('addSheet').hidden = true; }
+  document.getElementById('addPick').addEventListener('click', function (e) {
+    var b = e.target.closest('button');
+    if (!b || b.disabled) return;
+    addType = b.dataset.type;
+    renderAdd();
+  });
+  document.getElementById('addCancel').addEventListener('click', closeAdd);
+  document.getElementById('addForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!addType || !canAdd(addType)) { document.getElementById('addMsg').textContent = 'Choose WhatsApp or Telegram.'; return; }
+    var name = e.target.accname.value.replace(/\s+/g, ' ').trim().slice(0, 24);
+    closeAdd();
+    send('account', { op: 'add', type: addType, name: name });
+  });
+  document.getElementById('addBtn').addEventListener('click', function () { openAdd(); });
+  document.getElementById('addCard').addEventListener('click', function () { openAdd(); });
+  document.querySelectorAll('[data-add]').forEach(function (b) {
+    b.addEventListener('click', function () { openAdd(b.dataset.add); });
   });
   document.querySelectorAll('.toggle[data-setting]').forEach(function (b) {
     b.addEventListener('click', function () { set(b.dataset.setting, !s[b.dataset.setting]); });
@@ -1187,24 +1514,6 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   });
   document.querySelectorAll('[data-update]').forEach(function (b) {
     b.addEventListener('click', function () { send('update', b.dataset.update); });
-  });
-  // "Sign out" needs a second click within 4 s; the label says what the second click does.
-  document.querySelectorAll('[data-action]').forEach(function (b) {
-    var label = b.textContent, timer = null;
-    b.addEventListener('click', function () {
-      if (b.classList.contains('danger') && !b.classList.contains('armed')) {
-        b.classList.add('armed');
-        b.textContent = 'Click again to sign out';
-        timer = setTimeout(function () { b.classList.remove('armed'); b.textContent = label; }, 4000);
-        return;
-      }
-      clearTimeout(timer);
-      b.classList.remove('armed');
-      send('action', b.dataset.action);
-      b.disabled = true;
-      b.textContent = b.classList.contains('danger') ? 'Signing out…' : 'Reloading…';
-      setTimeout(function () { b.disabled = false; b.textContent = label; }, 2500);
-    });
   });
   document.getElementById('topResize').addEventListener('mousedown', function (e) {
     if (e.button === 0) send('window', 'resizeTop');
@@ -1224,6 +1533,10 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
       if (e.key === 'Escape') closeSheet();
       return;
     }
+    if (!document.getElementById('addSheet').hidden) {
+      if (e.key === 'Escape') closeAdd();
+      return;
+    }
     if ((s.platform === 'mac' ? e.metaKey : e.ctrlKey) && (e.key === 'l' || e.key === 'L')) {
       if (s.lockEnabled && !s.locked) send('lock', { op: 'now' });
       e.preventDefault();
@@ -1231,9 +1544,12 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
     }
     if (s.locked) return;
     var mod = s.platform === 'mac' ? e.metaKey : e.altKey;
-    if (e.ctrlKey && e.key === 'Tab') { select(other()); e.preventDefault(); }
-    else if (mod && !e.ctrlKey && e.key === '1') { select('wa'); e.preventDefault(); }
-    else if (mod && !e.ctrlKey && e.key === '2') { select('tg'); e.preventDefault(); }
+    var digit = /^[1-9]$/.test(e.key) ? +e.key : 0;
+    if (e.ctrlKey && e.key === 'Tab') { step(e.shiftKey ? -1 : 1); e.preventDefault(); }
+    else if (mod && !e.ctrlKey && digit) {
+      if (s.accounts[digit - 1]) select(s.accounts[digit - 1].id);
+      e.preventDefault();
+    }
     else if ((s.platform === 'mac' ? e.metaKey : e.ctrlKey) && e.key === ',') { openSettings(); e.preventDefault(); }
     else if (e.key === 'Escape' && s.settingsOpen) { openSettings(false); }
   });
@@ -1243,11 +1559,15 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   // API used by the native host.
   window.twincxt = {
     state: function (patch) { Object.assign(s, patch); render(); },
-    unread: function (svc, n) { s.unread[svc] = n; render(); },
+    unread: function (id, n) { s.unread[id] = n; render(); },
     update: function (u) { s.update = u; renderUpdate(); },
     lockResult: lockResult,
     focusLock: function () { setTimeout(focusUnlock, 0); },
-    loading: function (svc, on) { document.querySelector('.half[data-svc="' + svc + '"]').classList.toggle('loading', on); },
+    loading: function (id, on) {
+      s.loading[id] = !!on;
+      var b = tabs.querySelector('.half[data-id="' + id + '"]');
+      if (b) b.classList.toggle('loading', !!on);
+    },
     strip: function (bg, fg) {
       var st = document.getElementById('strip');
       st.style.background = bg || ''; st.style.color = fg || '';
@@ -1258,10 +1578,16 @@ svg.i { width: 16px; height: 16px; display: block; fill: none; stroke: currentCo
   if (host) {
     send('ready', { dark: darkQuery.matches });
   } else {
-    // Design preview in a normal browser: #dark #settings #tg #mac #linux #update
+    // Design preview in a normal browser: #dark #settings #tg #mac #linux #update #five #none #single
     var h = location.hash;
-    s.unread = { wa: 13, tg: 4 };
-    s.version = '1.2.0';
+    function demo(id, type, name) { return { id: id, type: type, name: name || '', zoom: 100, notify: true, preview: true, badge: true, tgVersion: 'a' }; }
+    s.accounts = [demo('wa', 'wa'), demo('tg', 'tg')];
+    if (h.indexOf('five') >= 0) s.accounts = [demo('wa', 'wa', 'Personal'), demo('a1', 'wa', 'Work'), demo('tg', 'tg'), demo('a2', 'wa'), demo('a3', 'tg', 'Community')];
+    if (h.indexOf('none') >= 0) s.accounts = [];
+    if (h.indexOf('single') >= 0) s.multiSession = false;
+    s.active = s.accounts.length ? s.accounts[0].id : '';
+    s.unread = { wa: 13, tg: 4, a1: 2 };
+    s.version = '1.3.0';
     if (h.indexOf('dark') >= 0) s.theme = 'dark';
     if (h.indexOf('settings') >= 0) s.settingsOpen = true;
     if (h.indexOf('tg') >= 0) s.active = 'tg';

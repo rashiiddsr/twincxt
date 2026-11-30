@@ -8,8 +8,8 @@
 //     minutes (0 = only on start).
 //   - Wrong PINs: after 5 in a row, each further try waits 30 s, doubling up
 //     to 5 minutes. The count survives restarts.
-//   - Forgot the PIN: "Forgot PIN?" signs out of WhatsApp and Telegram (their
-//     site data is deleted) and removes the PIN.
+//   - Forgot the PIN: "Forgot PIN?" signs out of every account (their site
+//     data is deleted; the accounts stay) and removes the PIN.
 //
 // This keeps people at your desk out of your chats. It does not encrypt the
 // data on disk.
@@ -129,6 +129,8 @@ extension AppDelegate {
     pushState()
     applyStrip()
     focusActive()
+    // The pages are hidden behind the lock screen: no camera for them.
+    releaseMedia("video", "locked")
   }
 
   func unlockApp() {
@@ -319,9 +321,8 @@ extension AppDelegate {
       startBio()
     case "reset":
       if !appLocked { return }
-      dlog("lock: forgot PIN, signing out of both services")
-      runAction("reset:wa")
-      runAction("reset:tg")
+      dlog("lock: forgot PIN, signing out of every account")
+      for a in cfg.accounts { runAction("reset:" + a.id) }
       clearLock()
       reply(true, "")
       unlockApp()

@@ -1,6 +1,7 @@
 //go:build windows
 
-// Twincxt: WhatsApp Web and Telegram Web in one native Windows window.
+// Twincxt: up to five WhatsApp Web and Telegram Web accounts in one native
+// Windows window.
 package main
 
 import (
@@ -56,12 +57,14 @@ func main() {
 	pSetAppUserModelID.Call(uintptr(unsafe.Pointer(id)))
 
 	a := &app{
-		cfg:    loadConfig(),
-		popups: map[uintptr]*popup{},
-		svcs: map[string]*service{
-			"wa": {id: "wa", name: "WhatsApp"},
-			"tg": {id: "tg", name: "Telegram"},
-		},
+		cfg:          loadConfig(),
+		popups:       map[uintptr]*popup{},
+		svcs:         map[string]*service{},
+		spares:       map[string]*spareWindow{},
+		sparePending: map[string]bool{},
+	}
+	for _, acc := range a.cfg.Accounts {
+		a.svcs[acc.ID] = &service{id: acc.ID, typ: acc.Type, profile: acc.Profile}
 	}
 	theApp = a
 	writeIcons()
@@ -89,6 +92,7 @@ func main() {
 
 	dataDir := filepath.Join(appDataDir(), "WebView2")
 	migrateLegacyProfile(dataDir)
+	removeUnusedProfiles(dataDir, a.cfg.Accounts)
 	err := createEnvironment(dataDir, func(env *environment, hr uintptr) {
 		if env == nil {
 			messageBox("Microsoft Edge WebView2 Runtime is missing or failed to start.\n\n"+
@@ -120,7 +124,8 @@ func main() {
 }
 
 func (a *app) startWebViews() {
-	a.env.createController(a.shellH, func(wv *webView) {
+	debugLog("webview2: runtime " + a.env.version + ", profiles=" + fmt.Sprint(a.env.profiles()))
+	a.env.createController(a.shellH, "", func(wv *webView) {
 		if wv == nil {
 			return
 		}
@@ -140,13 +145,8 @@ func (a *app) startWebViews() {
 		a.applyTheme()
 		wv.NavigateToString(shellHTML)
 	})
-	for _, id := range []string{"wa", "tg"} {
-		s := a.svcs[id]
-		a.env.createController(s.host, func(wv *webView) {
-			if wv != nil {
-				a.setupService(s, wv)
-			}
-		})
+	for _, acc := range a.cfg.Accounts {
+		a.startService(a.svcs[acc.ID])
 	}
 }
 

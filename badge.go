@@ -165,8 +165,10 @@ func (a *app) updateBadge() {
 	}
 	n := 0
 	if a.cfg.Badge {
-		for _, s := range a.svcs {
-			n += s.unread
+		for _, acc := range a.cfg.Accounts {
+			if s := a.svc(acc.ID); s != nil && acc.Badge {
+				n += s.unread
+			}
 		}
 	}
 	if v, err := strconv.Atoi(os.Getenv("TWINCXT_TEST_BADGE")); err == nil {

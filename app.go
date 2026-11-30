@@ -38,14 +38,16 @@ var (
 	sideDark  = rgb{0x1A, 0x1A, 0x1A}
 )
 
+// service is the WebView of one account (see account in config.go).
 type service struct {
-	id     string
-	name   string
-	host   uintptr // child HWND holding the WebView
-	wv     *webView
-	unread int
-	strip  *rgb // last top colour reported by the page
-	ready  bool
+	id      string  // account id
+	typ     string  // wa | tg
+	profile string  // WebView2 profile
+	host    uintptr // child HWND holding the WebView
+	wv      *webView
+	unread  int
+	strip   *rgb // last top colour reported by the page
+	ready   bool
 
 	// Background policy. A service you leave stays "warm" (fully running,
 	// just covered) so switching back is instant and calls keep working.
@@ -74,7 +76,7 @@ const testClickTimer = 2
 
 type popup struct {
 	wv  *webView
-	svc string
+	svc string // account id
 	// closing: the window is on its way out (the page closed it, or we gave
 	// WhatsApp the chance to take the call back). The next WM_CLOSE destroys.
 	closing bool
@@ -119,8 +121,8 @@ type app struct {
 	helloGen       int
 	helloTried     bool // Windows Hello was offered for this lock already
 	awaySince      time.Time
-	spare          *spareWindow
-	sparePending   bool
+	spares         map[string]*spareWindow // ready call windows, per WebView2 profile
+	sparePending   map[string]bool
 	popupTested    bool
 	taskbarCreated uint32
 }
@@ -128,20 +130,6 @@ type app struct {
 var theApp *app
 
 func (a *app) svc(id string) *service { return a.svcs[id] }
-
-func (a *app) other(id string) string {
-	if id == "wa" {
-		return "tg"
-	}
-	return "wa"
-}
-
-func (a *app) serviceURL(id string) string {
-	if id == "wa" {
-		return "https://web.whatsapp.com/"
-	}
-	return "https://web.telegram.org/" + a.cfg.TelegramVersion + "/"
-}
 
 func (a *app) isDark() bool {
 	switch a.cfg.Theme {
@@ -215,7 +203,7 @@ func (a *app) createWindow() {
 	pSetWindowPos.Call(a.hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED)
 
 	a.shellH = a.createHost()
-	for _, s := range []*service{a.svcs["wa"], a.svcs["tg"]} {
+	for _, s := range a.svcs {
 		s.host = a.createHost()
 	}
 	a.startLock()
@@ -311,6 +299,8 @@ func (a *app) setCold(s *service, cold bool) {
 		debugLog(s.id + ": memory target now " + itoa(int64(s.wv.MemoryTarget())))
 	}
 	if cold {
+		// Nobody sees a paused page: it must not keep the camera or microphone.
+		a.releaseMedia(s, "all")
 		pShowWindow.Call(s.host, SW_HIDE)
 	} else {
 		pShowWindow.Call(s.host, SW_SHOWNA)
@@ -405,7 +395,7 @@ func mainWndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		}
 	case WM_CLOSE:
 		if a != nil && !a.quitting && a.cfg.CloseAction == "tray" {
-			pShowWindow.Call(hwnd, SW_HIDE)
+			a.hideToTray()
 			return 0
 		}
 		if a != nil {
@@ -449,7 +439,7 @@ func mainWndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		}
 		if a != nil && wp == testClickTimer {
 			pKillTimer.Call(hwnd, testClickTimer)
-			if wa := a.svc("wa"); wa.wv != nil {
+			if wa := a.firstOfType("wa"); wa != nil && wa.wv != nil {
 				// First a click on the "Video call" test button (must stay in
 				// the main window), then on "Move to new window" (must open).
 				for _, y := range []string{"100", "30"} {
@@ -554,10 +544,38 @@ func (a *app) showWindow() {
 func (a *app) toggleWindow() {
 	fg, _, _ := pGetForegroundWindow.Call()
 	if isVisible(a.hwnd) && !isIconic(a.hwnd) && fg == a.hwnd {
-		pShowWindow.Call(a.hwnd, SW_HIDE)
+		a.hideToTray()
 		return
 	}
 	a.showWindow()
+}
+
+// hideToTray hides the window while Twincxt keeps running. Pages keep
+// running out of sight, so they are told to let go of the camera, the
+// microphone and screen sharing first (unless a call window is open, which
+// you can still see).
+func (a *app) hideToTray() {
+	if a.cfg.ReleaseMedia {
+		for _, s := range a.svcs {
+			a.releaseMedia(s, "all")
+		}
+	}
+	pShowWindow.Call(a.hwnd, SW_HIDE)
+}
+
+// releaseMedia stops the camera and microphone tracks of an account's page
+// (kind "video": only camera and screen sharing). Skipped while the account
+// has a call window open.
+func (a *app) releaseMedia(s *service, kind string) {
+	if s == nil || s.wv == nil {
+		return
+	}
+	for _, p := range a.popups {
+		if p.svc == s.id && !p.closing {
+			return
+		}
+	}
+	s.wv.Eval("window.twincxtReleaseMedia && window.twincxtReleaseMedia('" + kind + "')")
 }
 
 // restart relaunches Twincxt after the WebView2 browser process died (every
@@ -606,10 +624,10 @@ func (a *app) quit() {
 		}
 		pDestroyWindow.Call(h)
 	}
-	if a.spare != nil {
-		closeWV(a.spare.wv)
-		pDestroyWindow.Call(a.spare.hwnd)
-		a.spare = nil
+	for profile, sp := range a.spares {
+		closeWV(sp.wv)
+		pDestroyWindow.Call(sp.hwnd)
+		delete(a.spares, profile)
 	}
 	for _, s := range a.svcs {
 		closeWV(s.wv)
@@ -638,15 +656,15 @@ func (a *app) saveWindow() {
 	a.cfg.save()
 }
 
-// activate handles "twincxt:open/wa" style requests from toasts and from a
-// second launch of the exe.
+var openArgRe = regexp.MustCompile(`open/([a-z0-9]{1,16})`)
+
+// activate handles "twincxt:open/<account id>" requests from toasts and from
+// a second launch of the exe.
 func (a *app) activate(arg string) {
 	arg = strings.TrimSpace(arg)
 	switch {
-	case strings.Contains(arg, "open/wa"):
-		a.selectService("wa", "notification")
-	case strings.Contains(arg, "open/tg"):
-		a.selectService("tg", "notification")
+	case openArgRe.MatchString(arg):
+		a.selectService(openArgRe.FindStringSubmatch(arg)[1], "notification")
 	case strings.Contains(arg, protocolName+":settings"):
 		a.settings = true
 		a.layout()
@@ -685,6 +703,8 @@ func (a *app) onShellMessage(raw string) {
 		a.applyStrip()
 	case "select":
 		a.selectService(str(), "sidebar")
+	case "account":
+		a.onAccountMessage(m.Data)
 	case "settings":
 		var on bool
 		_ = json.Unmarshal(m.Data, &on)
@@ -753,36 +773,43 @@ func (a *app) pushState() {
 	if !a.shellOK {
 		return
 	}
+	accounts := []map[string]any{}
+	for _, acc := range a.cfg.Accounts {
+		accounts = append(accounts, map[string]any{
+			"id": acc.ID, "type": acc.Type, "name": acc.Name, "zoom": acc.Zoom,
+			"notify": acc.Notify, "preview": acc.Preview, "badge": acc.Badge, "tgVersion": acc.TgVersion,
+		})
+	}
 	st := map[string]any{
-		"active":          a.cfg.Active,
-		"theme":           a.cfg.Theme,
-		"zoom":            map[string]int{"wa": a.cfg.ZoomWA, "tg": a.cfg.ZoomTG},
-		"autostart":       a.cfg.Autostart,
-		"startHidden":     a.cfg.StartHidden,
-		"closeAction":     a.cfg.CloseAction,
-		"notifyWa":        a.cfg.NotifyWA,
-		"notifyTg":        a.cfg.NotifyTG,
-		"telegramVersion": a.cfg.TelegramVersion,
-		"autoUpdate":      a.cfg.AutoUpdate,
-		"blurMessages":    a.cfg.BlurMessages,
-		"blurPreviews":    a.cfg.BlurPreviews,
-		"blurNames":       a.cfg.BlurNames,
-		"blurPhotos":      a.cfg.BlurPhotos,
-		"blurMedia":       a.cfg.BlurMedia,
-		"lockEnabled":     a.cfg.LockEnabled,
-		"locked":          a.appLocked,
-		"lockAfter":       a.cfg.LockAfter,
-		"lockType":        a.cfg.LockType,
-		"lockBiometric":   a.cfg.LockBiometric,
-		"badge":           a.cfg.Badge,
-		"downloadDir":     a.downloadDir(),
-		"downloadCustom":  a.cfg.DownloadDir != "",
-		"downloadAsk":     a.cfg.DownloadAsk,
-		"biometric":       map[string]any{"available": a.helloAvailable, "name": "Windows Hello"},
-		"platform":        "windows",
-		"version":         appVersion,
-		"maximized":       isZoomed(a.hwnd),
-		"settingsOpen":    a.settings,
+		"accounts":       accounts,
+		"active":         a.cfg.Active,
+		"maxAccounts":    maxAccounts,
+		"multiSession":   a.env == nil || a.env.profiles(),
+		"releaseMedia":   a.cfg.ReleaseMedia,
+		"theme":          a.cfg.Theme,
+		"autostart":      a.cfg.Autostart,
+		"startHidden":    a.cfg.StartHidden,
+		"closeAction":    a.cfg.CloseAction,
+		"autoUpdate":     a.cfg.AutoUpdate,
+		"blurMessages":   a.cfg.BlurMessages,
+		"blurPreviews":   a.cfg.BlurPreviews,
+		"blurNames":      a.cfg.BlurNames,
+		"blurPhotos":     a.cfg.BlurPhotos,
+		"blurMedia":      a.cfg.BlurMedia,
+		"lockEnabled":    a.cfg.LockEnabled,
+		"locked":         a.appLocked,
+		"lockAfter":      a.cfg.LockAfter,
+		"lockType":       a.cfg.LockType,
+		"lockBiometric":  a.cfg.LockBiometric,
+		"badge":          a.cfg.Badge,
+		"downloadDir":    a.downloadDir(),
+		"downloadCustom": a.cfg.DownloadDir != "",
+		"downloadAsk":    a.cfg.DownloadAsk,
+		"biometric":      map[string]any{"available": a.helloAvailable, "name": "Windows Hello"},
+		"platform":       "windows",
+		"version":        appVersion,
+		"maximized":      isZoomed(a.hwnd),
+		"settingsOpen":   a.settings,
 	}
 	b, _ := json.Marshal(st)
 	a.shell.Eval("twincxt.state(" + string(b) + ")")
@@ -850,11 +877,11 @@ func (a *app) selectService(id, source string) {
 }
 
 func (a *app) setZoom(id string, z int) {
-	if id == "wa" {
-		a.cfg.ZoomWA = z
-	} else {
-		a.cfg.ZoomTG = z
+	acc := a.account(id)
+	if acc == nil {
+		return
 	}
+	acc.Zoom = z
 	if s := a.svc(id); s != nil && s.wv != nil {
 		s.wv.SetZoom(float64(z) / 100)
 	}
@@ -876,7 +903,11 @@ func (a *app) setOption(key string, raw json.RawMessage) {
 	case "startHidden":
 		a.cfg.StartHidden = b
 	case "closeAction":
-		a.cfg.CloseAction = s
+		if s == "quit" || s == "tray" {
+			a.cfg.CloseAction = s
+		}
+	case "releaseMedia":
+		a.cfg.ReleaseMedia = b
 	case "notifyMode":
 		if s == "toast" || s == "attention" || s == "both" {
 			a.cfg.NotifyMode = s
@@ -899,7 +930,7 @@ func (a *app) setOption(key string, raw json.RawMessage) {
 		case "blurMedia":
 			a.cfg.BlurMedia = b
 		}
-		for _, s := range []*service{a.svc("wa"), a.svc("tg")} {
+		for _, s := range a.svcs {
 			a.pushPrivacy(s)
 		}
 	case "lockBiometric":
@@ -918,32 +949,32 @@ func (a *app) setOption(key string, raw json.RawMessage) {
 		if n == 0 || n == 1 || n == 5 || n == 15 {
 			a.cfg.LockAfter = n
 		}
-	case "notifyWa":
-		a.cfg.NotifyWA = b
-	case "notifyTg":
-		a.cfg.NotifyTG = b
-	case "telegramVersion":
-		if s != a.cfg.TelegramVersion && (s == "a" || s == "k") {
-			a.cfg.TelegramVersion = s
-			if tg := a.svc("tg"); tg.wv != nil {
-				tg.wv.Navigate(a.serviceURL("tg"))
-			}
-		}
 	}
 	a.cfg.save()
 	a.pushState()
 }
 
-func (a *app) applyTheme() {
-	scheme := 0
+// colorScheme is the WebView2 PreferredColorScheme for the theme setting.
+func (a *app) colorScheme() int {
 	switch a.cfg.Theme {
 	case "light":
-		scheme = 1
+		return 1
 	case "dark":
-		scheme = 2
+		return 2
 	}
+	return 0
+}
+
+func (a *app) applyTheme() {
+	scheme := a.colorScheme()
 	if a.shell != nil {
 		a.shell.SetColorScheme(scheme)
+	}
+	// The scheme is kept per WebView2 profile; accounts may have their own.
+	for _, s := range a.svcs {
+		if s.wv != nil && s.profile != "" {
+			s.wv.SetColorScheme(scheme)
+		}
 	}
 	a.applyFrameTheme()
 	pInvalidateRect.Call(a.hwnd, 0, 1)
@@ -962,15 +993,34 @@ func (a *app) runAction(action string) {
 	case "reload":
 		s.wv.Navigate(a.serviceURL(s.id))
 	case "reset":
-		u, _ := url.Parse(a.serviceURL(s.id))
-		origin := u.Scheme + "://" + u.Host
-		params, _ := json.Marshal(map[string]string{"origin": origin, "storageTypes": "all"})
-		s.wv.CallCDP("Storage.clearDataForOrigin", string(params), func() {
+		a.signOut(s, func() {
 			s.unread = 0
 			a.pushUnread(s)
-			s.wv.Navigate(a.serviceURL(s.id))
+			a.updateTray()
+			if s.wv != nil {
+				s.wv.Navigate(a.serviceURL(s.id))
+			}
 		})
 	}
+}
+
+// signOut deletes an account's site data (cookies, storage, caches) for its
+// service's sites, then calls done.
+func (a *app) signOut(s *service, done func()) {
+	origins := []string{"https://web.telegram.org"}
+	if s.typ == "wa" {
+		origins = []string{"https://web.whatsapp.com", "https://www.whatsapp.com"}
+	}
+	var next func(i int)
+	next = func(i int) {
+		if i == len(origins) || s.wv == nil {
+			done()
+			return
+		}
+		params, _ := json.Marshal(map[string]string{"origin": origins[i], "storageTypes": "all"})
+		s.wv.CallCDP("Storage.clearDataForOrigin", string(params), func() { next(i + 1) })
+	}
+	next(0)
 }
 
 // ---- services -----------------------------------------------------------------
@@ -985,12 +1035,14 @@ func (a *app) setupService(s *service, wv *webView) {
 		bg = rgb{0x16, 0x17, 0x17}
 	}
 	wv.SetBackground(bg)
-	a.configureWebView(wv, s.id)
-	wv.AddInitScript(serviceScript(s.id))
-	if s.id == "wa" {
-		wv.SetZoom(float64(a.cfg.ZoomWA) / 100)
-	} else {
-		wv.SetZoom(float64(a.cfg.ZoomTG) / 100)
+	id := s.id
+	a.configureWebView(wv, func() string { return id })
+	wv.AddInitScript(serviceScript(s.typ))
+	if acc := a.account(s.id); acc != nil {
+		wv.SetZoom(float64(acc.Zoom) / 100)
+	}
+	if s.profile != "" {
+		wv.SetColorScheme(a.colorScheme())
 	}
 
 	wv.OnMessage(func(raw string) { a.onServiceMessage(s, raw) })
@@ -1008,13 +1060,13 @@ func (a *app) setupService(s *service, wv *webView) {
 	wv.OnNavigationCompleted(func() {
 		a.pushPrivacy(s)
 		// Test hook (TWINCXT_TEST_DOWNLOAD=1): the page downloads a small file.
-		if s.id == "wa" && os.Getenv("TWINCXT_TEST_DOWNLOAD") != "" {
+		if s == a.firstOfType("wa") && os.Getenv("TWINCXT_TEST_DOWNLOAD") != "" {
 			wv.Eval(`setTimeout(function(){var l=document.createElement('a');l.href=URL.createObjectURL(new Blob(['hello from twincxt'],{type:'text/plain'}));l.download='twincxt-test.txt';document.documentElement.appendChild(l);l.click();},2000)`)
 		}
 		// Test hook (TWINCXT_TEST_POPUP=1): one popup opened by the page on
 		// its own (must be blocked) and one opened from a real click on a test
 		// button (must open, with content written right after window.open).
-		if s.id == "wa" && os.Getenv("TWINCXT_TEST_POPUP") != "" && !a.popupTested {
+		if s == a.firstOfType("wa") && os.Getenv("TWINCXT_TEST_POPUP") != "" && !a.popupTested {
 			a.popupTested = true
 			wv.Eval(`(function(){
   function open(t){var w=window.open('','twincxt-'+t,'width=520,height=360');
@@ -1069,13 +1121,17 @@ func (a *app) setupService(s *service, wv *webView) {
 	})
 	wv.Navigate(a.serviceURL(s.id))
 	a.layout()
-	a.prepareSpare()
+	if s.typ == "wa" {
+		a.prepareSpare(s.profile) // WhatsApp's call window
+	}
 }
 
 // configureWebView applies settings shared by service WebViews and popups.
-func (a *app) configureWebView(wv *webView, svcID string) {
+// owner returns the account the WebView belongs to (a ready call window gets
+// its account only when it is opened).
+func (a *app) configureWebView(wv *webView, owner func() string) {
 	wv.ApplySettings(webViewSettings{userAgent: a.userAgent(), contextMenus: true})
-	wv.OnContextMenu(browserMenuItems)
+	wv.OnContextMenu(keepMenuItem)
 	wv.OnPermission(func(uri string, kind int32) int32 {
 		if !trustedURL(uri) {
 			return permDeny
@@ -1105,7 +1161,7 @@ func (a *app) configureWebView(wv *webView, svcID string) {
 				req.Handled()
 				return
 			}
-			a.openPopup(req, svcID)
+			a.openPopup(req, owner())
 			return
 		}
 		if strings.HasPrefix(req.URI, "http") || strings.HasPrefix(req.URI, "mailto:") || strings.HasPrefix(req.URI, "tel:") {
@@ -1113,15 +1169,25 @@ func (a *app) configureWebView(wv *webView, svcID string) {
 		}
 		req.Handled()
 	})
-	wv.OnDownload(func(path string, finish func(string, bool)) { a.startDownload(svcID, path, finish) })
+	wv.OnDownload(func(path string, finish func(string, bool)) { a.startDownload(owner(), path, finish) })
 	wv.OnAcceleratorKey(a.handleShortcut)
 }
 
-var browserMenuItems = map[string]bool{
-	"back": true, "forward": true, "reload": true, "saveAs": true, "print": true,
-	"createQrCode": true, "inspectElement": true, "share": true, "webCapture": true,
-	"openLinkInNewWindow": true, "saveLinkAs": true, "saveImageAs": true, "saveMediaAs": true,
-	"copyLinkToHighlight": true, "readAloud": true, "translate": true, "searchWebFor": true,
+// keepMenuItem decides which entries of the page's right-click menu stay.
+// Only what works inside a chat app is kept: editing, spelling, emoji, copying
+// text or a picture, and copying a real web link. Browser entries (Back, Save
+// as, Print, Open in new window…) and anything about the address of a picture
+// or video are dropped: WhatsApp and Telegram show media from private blob:
+// addresses that cannot be opened anywhere else.
+func keepMenuItem(name, link string) bool {
+	switch name {
+	case "undo", "redo", "cut", "copy", "paste", "pasteAndMatchStyle", "selectAll",
+		"emoji", "spellCheck", "copyImage":
+		return true
+	case "copyLinkLocation":
+		return strings.HasPrefix(link, "https://") || strings.HasPrefix(link, "http://")
+	}
+	return false
 }
 
 func trustedURL(raw string) bool {
@@ -1180,11 +1246,14 @@ func (a *app) onServiceMessage(s *service, raw string) {
 		a.dropClosingPopups(s.id)
 	case "popupBlocked":
 		debugLog(s.id + ": call window kept in main window (last click: " + m.Label + ")")
+	case "mediaReleased":
+		debugLog(s.id + ": camera / microphone turned off")
 	}
 }
 
 func (a *app) notify(s *service, title, body string) {
-	if (s.id == "wa" && !a.cfg.NotifyWA) || (s.id == "tg" && !a.cfg.NotifyTG) {
+	acc := a.account(s.id)
+	if acc == nil || !acc.Notify {
 		return
 	}
 	fg, _, _ := pGetForegroundWindow.Call()
@@ -1192,18 +1261,22 @@ func (a *app) notify(s *service, title, body string) {
 	if focused && s.id == a.cfg.Active && !a.settings {
 		return // the user is already looking at it
 	}
+	name := a.label(acc)
 	if title == "" {
-		title = s.name
+		title = name
 	}
-	if a.appLocked {
-		// Locked: say that something arrived, not what.
-		title, body = s.name, "New message"
+	if a.appLocked || !acc.Preview {
+		// Locked, or message text turned off: say that something arrived, not what.
+		title, body = name, "New message"
+	} else if a.countOfType(acc.Type) > 1 {
+		// Several accounts of one service: say which one it is for.
+		title = title + " · " + name
 	}
 	t := toast{
 		Title:  title,
 		Body:   body,
 		Launch: protocolName + ":open/" + s.id,
-		Icon:   serviceIconPath(s.id),
+		Icon:   serviceIconPath(s.typ),
 		Silent: true, // the pages play their own notification sound
 	}
 	t.show()
@@ -1216,16 +1289,21 @@ func (a *app) handleShortcut(vk uint32) bool {
 		a.lockNow()
 		return true
 	}
+	digit := vk >= '1' && vk <= '9'
 	if a.appLocked {
-		return (alt && (vk == '1' || vk == '2')) || (ctrl && (vk == VK_TAB || vk == VK_OEM_COMMA))
+		return (alt && digit) || (ctrl && (vk == VK_TAB || vk == VK_OEM_COMMA))
 	}
 	switch {
-	case alt && !ctrl && vk == '1':
-		a.selectService("wa", "Alt+1")
-	case alt && !ctrl && vk == '2':
-		a.selectService("tg", "Alt+2")
+	case alt && !ctrl && digit:
+		if i := int(vk - '1'); i < len(a.cfg.Accounts) {
+			a.selectService(a.cfg.Accounts[i].ID, "Alt+"+string(rune(vk)))
+		}
 	case ctrl && !alt && vk == VK_TAB:
-		a.selectService(a.other(a.cfg.Active), "Ctrl+Tab")
+		dir := 1
+		if shift {
+			dir = -1
+		}
+		a.selectService(a.nextAccount(dir), "Ctrl+Tab")
 	case ctrl && !alt && !shift && vk == VK_OEM_COMMA:
 		a.settings = !a.settings
 		a.layout()
@@ -1241,10 +1319,13 @@ func (a *app) handleShortcut(vk uint32) bool {
 // ---- popups (call windows etc.) ----------------------------------------------
 
 // A popup WebView is kept ready in a hidden window so a window.open() request
-// (e.g. WhatsApp's call window) can be answered synchronously.
+// (e.g. WhatsApp's call window) can be answered synchronously. WebView2 hands
+// a page only a new window of its own profile, so there is one per profile
+// that holds a WhatsApp account.
 type spareWindow struct {
-	hwnd uintptr
-	wv   *webView
+	hwnd  uintptr
+	wv    *webView
+	owner string // account id, set when the window is handed to a page
 }
 
 func (a *app) createPopupWindow(title string) uintptr {
@@ -1261,16 +1342,18 @@ func (a *app) createPopupWindow(title string) uintptr {
 	return hwnd
 }
 
-// prepareSpare creates the next ready-to-use popup WebView in the background.
-func (a *app) prepareSpare() {
-	if a.env == nil || a.spare != nil || a.sparePending || a.quitting {
+// prepareSpare creates the next ready-to-use popup WebView of a profile in the
+// background.
+func (a *app) prepareSpare(profile string) {
+	if a.env == nil || a.spares[profile] != nil || a.sparePending[profile] || a.quitting {
 		return
 	}
-	a.sparePending = true
+	a.sparePending[profile] = true
 	hwnd := a.createPopupWindow(appName)
-	a.env.createController(hwnd, func(wv *webView) {
-		a.sparePending = false
-		if wv == nil || a.quitting {
+	sp := &spareWindow{hwnd: hwnd}
+	a.env.createController(hwnd, profile, func(wv *webView) {
+		delete(a.sparePending, profile)
+		if wv == nil || a.quitting || !a.profileInUse(profile) {
 			if wv != nil {
 				wv.Close()
 				wv.Release()
@@ -1285,8 +1368,11 @@ func (a *app) prepareSpare() {
 		wv.SetBackground(bg)
 		wv.FitHost()
 		wv.SetVisible(false) // hidden until handed to a page
-		a.configureWebView(wv, "wa")
+		a.configureWebView(wv, func() string { return sp.owner })
 		wv.AddInitScript(popupScript("wa"))
+		if profile != "" {
+			wv.SetColorScheme(a.colorScheme())
+		}
 		wv.OnTitleChanged(func(t string) {
 			if t != "" {
 				pSetWindowText.Call(hwnd, utf16ptr(t))
@@ -1301,28 +1387,45 @@ func (a *app) prepareSpare() {
 			pShowWindow.Call(hwnd, SW_HIDE) // disappear at once; cleanup follows
 			pPostMessage.Call(hwnd, WM_CLOSE, 0, 0)
 		})
-		a.spare = &spareWindow{hwnd: hwnd, wv: wv}
-		debugLog("popup: spare ready")
+		sp.wv = wv
+		a.spares[profile] = sp
+		debugLog("popup: spare ready for profile '" + profile + "'")
 	})
 }
 
+// profileInUse reports whether an account still uses a WebView2 profile.
+func (a *app) profileInUse(profile string) bool {
+	for _, s := range a.svcs {
+		if s.profile == profile {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) openPopup(req *newWindowRequest, svcID string) {
-	sp := a.spare
+	s := a.svc(svcID)
+	if s == nil {
+		req.Handled()
+		return
+	}
+	sp := a.spares[s.profile]
 	if sp == nil {
 		// Nothing ready: let WebView2 open its own window. It looks plainer,
 		// but its content always works.
 		debugLog("popup: no spare ready, default window for " + req.URI)
-		a.prepareSpare()
+		a.prepareSpare(s.profile)
 		return
 	}
-	a.spare = nil
+	delete(a.spares, s.profile)
+	sp.owner = svcID
 	debugLog("popup: " + svcID + " " + req.URI)
 	a.popups[sp.hwnd] = &popup{svc: svcID, wv: sp.wv}
 	req.Attach(sp.wv)
 
-	title := "WhatsApp"
-	if svcID == "tg" {
-		title = "Telegram"
+	title := appName
+	if acc := a.account(svcID); acc != nil {
+		title = a.label(acc)
 	}
 	pSetWindowText.Call(sp.hwnd, utf16ptr(title))
 	dpi := dpiOf(a.hwnd)
@@ -1342,7 +1445,7 @@ func (a *app) openPopup(req *newWindowRequest, svcID string) {
 	sp.wv.SetVisible(true)
 	sp.wv.NotifyMoved()
 	sp.wv.Focus()
-	a.prepareSpare() // ready for the next one
+	a.prepareSpare(s.profile) // ready for the next one
 }
 
 func popupWndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
@@ -1363,8 +1466,8 @@ func popupWndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		// You closed the call window: hide it at once and let WhatsApp move
 		// the call back to the main window (its "Move here"), which also hands
 		// the camera back. Destroyed when the page closes it, or after 3 s.
-		if p := a.popups[hwnd]; p != nil && !p.closing && p.svc == "wa" {
-			if wa := a.svc("wa"); wa != nil && wa.wv != nil {
+		if p := a.popups[hwnd]; p != nil && !p.closing {
+			if wa := a.svc(p.svc); wa != nil && wa.typ == "wa" && wa.wv != nil {
 				p.closing = true
 				// Make it invisible instead of hiding it: a hidden window counts
 				// as "not shown", which pauses its video and makes WhatsApp
@@ -1407,7 +1510,11 @@ func (a *app) trayData() notifyIconData {
 	d.Size = uint32(unsafe.Sizeof(d))
 	d.Icon = loadAppIcon(scale(16, dpiOf(a.hwnd)))
 	tip := appName
-	if total := a.svcs["wa"].unread + a.svcs["tg"].unread; total > 0 {
+	total := 0
+	for _, s := range a.svcs {
+		total += s.unread
+	}
+	if total > 0 {
 		tip = fmt.Sprintf("%s · %d unread", appName, total)
 	}
 	copy(d.Tip[:len(d.Tip)-1], windows.StringToUTF16(tip))
@@ -1432,11 +1539,10 @@ func (a *app) removeTray() {
 func (a *app) trayMenu() {
 	const (
 		cmdOpen = iota + 1
-		cmdWA
-		cmdTG
 		cmdSettings
 		cmdQuit
 		cmdLock
+		cmdAccount = 100 // + index of the account
 	)
 	menu, _, _ := pCreatePopupMenu.Call()
 	label := func(name string, n int) string {
@@ -1447,9 +1553,19 @@ func (a *app) trayMenu() {
 	}
 	pAppendMenu.Call(menu, MF_STRING, cmdOpen, utf16ptr("Open "+appName))
 	pAppendMenu.Call(menu, MF_SEPARATOR, 0, 0)
-	pAppendMenu.Call(menu, MF_STRING, cmdWA, utf16ptr(label("WhatsApp", a.svcs["wa"].unread)))
-	pAppendMenu.Call(menu, MF_STRING, cmdTG, utf16ptr(label("Telegram", a.svcs["tg"].unread)))
-	pAppendMenu.Call(menu, MF_SEPARATOR, 0, 0)
+	ids := []string{}
+	for i := range a.cfg.Accounts {
+		acc := &a.cfg.Accounts[i]
+		n := 0
+		if s := a.svc(acc.ID); s != nil {
+			n = s.unread
+		}
+		ids = append(ids, acc.ID)
+		pAppendMenu.Call(menu, MF_STRING, uintptr(cmdAccount+i), utf16ptr(label(a.label(acc), n)))
+	}
+	if len(ids) > 0 {
+		pAppendMenu.Call(menu, MF_SEPARATOR, 0, 0)
+	}
 	if a.cfg.LockEnabled && !a.appLocked {
 		pAppendMenu.Call(menu, MF_STRING, cmdLock, utf16ptr("Lock"))
 	}
@@ -1461,14 +1577,13 @@ func (a *app) trayMenu() {
 	cmd, _, _ := pTrackPopupMenu.Call(menu, TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_BOTTOMALIGN, uintptr(pt.X), uintptr(pt.Y), 0, a.hwnd, 0)
 	pPostMessage.Call(a.hwnd, WM_NULL, 0, 0)
 	pDestroyMenu.Call(menu)
+	if i := int(cmd) - cmdAccount; i >= 0 && i < len(ids) {
+		a.selectService(ids[i], "tray")
+		a.showWindow()
+		return
+	}
 	switch cmd {
 	case cmdOpen:
-		a.showWindow()
-	case cmdWA:
-		a.selectService("wa", "tray")
-		a.showWindow()
-	case cmdTG:
-		a.selectService("tg", "tray")
 		a.showWindow()
 	case cmdSettings:
 		a.settings = true
@@ -1487,8 +1602,9 @@ func (a *app) trayMenu() {
 
 func appIconPath() string { return filepath.Join(appDataDir(), "icons", "app.png") }
 
-func serviceIconPath(id string) string {
-	p := filepath.Join(appDataDir(), "icons", id+".png")
+// serviceIconPath is the toast icon of a service type (wa | tg).
+func serviceIconPath(typ string) string {
+	p := filepath.Join(appDataDir(), "icons", typ+".png")
 	if _, err := os.Stat(p); err == nil {
 		return p
 	}

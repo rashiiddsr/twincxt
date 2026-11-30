@@ -52,6 +52,52 @@
     };
   }
 
+  // ---- camera, microphone and screen sharing -----------------------------------
+  // Every track the page opens is remembered, so the host can switch them all
+  // off when nobody can see the page any more (window closed to the tray, app
+  // locked, page paused in the background). Without this a hidden page could
+  // keep the camera on. window.twincxtReleaseMedia('all' | 'video') returns how
+  // many tracks it stopped; the page gets an "ended" event as if the device
+  // had been unplugged, so its own buttons show the camera as off.
+  var tracks = [];
+  function keepTrack(t) { if (t && tracks.indexOf(t) < 0) tracks.push(t); }
+  function wrapMedia(w) {
+    try {
+      var md = w.navigator && w.navigator.mediaDevices;
+      if (!md || md.__twincxt) return;
+      ['getUserMedia', 'getDisplayMedia'].forEach(function (name) {
+        var orig = md[name];
+        if (typeof orig !== 'function') return;
+        md[name] = function () {
+          return orig.apply(md, arguments).then(function (stream) {
+            try { stream.getTracks().forEach(keepTrack); } catch (e) {}
+            return stream;
+          });
+        };
+      });
+      Object.defineProperty(md, '__twincxt', { value: true });
+      var proto = w.MediaStreamTrack && w.MediaStreamTrack.prototype;
+      if (proto && proto.clone && !proto.__twincxt) {
+        var clone = proto.clone;
+        proto.clone = function () { var t = clone.apply(this, arguments); keepTrack(t); return t; };
+        Object.defineProperty(proto, '__twincxt', { value: true });
+      }
+    } catch (e) {}
+  }
+  wrapMedia(window);
+  window.twincxtReleaseMedia = function (kind) {
+    var n = 0;
+    tracks = tracks.filter(function (t) {
+      if (t.readyState === 'ended') return false;
+      if (kind === 'video' && t.kind !== 'video') return true;
+      try { t.stop(); n++; } catch (e) {}
+      try { t.dispatchEvent(new Event('ended')); } catch (e) {}
+      return false;
+    });
+    if (n) post({ type: 'mediaReleased', count: n });
+    return n;
+  };
+
   if (window.top !== window || __POPUP__) return;
 
   // ---- privacy blur ----------------------------------------------------------
@@ -135,7 +181,10 @@
         post({ type: 'popupBlocked', label: lastLabel });
         return null;
       }
-      return nativeOpen.apply(window, arguments);
+      var w = nativeOpen.apply(window, arguments);
+      // A call window is written by this page: its camera is tracked here too.
+      if (w && internal) wrapMedia(w);
+      return w;
     };
   }
 

@@ -3,7 +3,8 @@
 // page script ui/service.js.
 //
 // Layout: one window. The shell (sidebar, title strip, settings) covers it;
-// the WhatsApp and Telegram views sit in the content area on top of it.
+// the account views (up to five, each WhatsApp or Telegram) sit in the
+// content area on top of it.
 
 import AppKit
 import LocalAuthentication
@@ -16,7 +17,6 @@ let SIDE_W: CGFloat = 76
 let STRIP_H: CGFloat = 38
 let MIN_W: CGFloat = 960
 let MIN_H: CGFloat = 620
-let NAMES = ["wa": "WhatsApp", "tg": "Telegram"]
 
 func trusted(_ url: URL?) -> Bool {
   guard let u = url, u.scheme?.lowercased() == "https", let h = u.host?.lowercased() else { return false }
@@ -49,18 +49,20 @@ let MOVE_HERE_JS = """
 let BRIDGE_JS = "window.twincxtBridge={postMessage:function(s){window.webkit.messageHandlers.twincxtService.postMessage(String(s));}};"
 let HOST_JS = "window.twincxtHost={postMessage:function(s){window.webkit.messageHandlers.twincxt.postMessage(String(s));}};"
 
+// An account's page in the main window.
 final class Service {
-  let id: String
+  let acc: Account
   var view: WKWebView!
   var unread = 0
   var strip: [Int]?
   var ready = false
   var titleObs: NSKeyValueObservation?
-  init(_ id: String) { self.id = id }
+  init(_ acc: Account) { self.acc = acc }
+  var id: String { acc.id }
 }
 
 final class Popup {
-  let svc: String
+  let svc: String // account id
   let window: NSWindow
   let view: WKWebView
   var closing = false
@@ -73,7 +75,8 @@ final class Popup {
 }
 
 struct ViewInfo {
-  let svc: String
+  let svc: String // account id
+  let type: String // wa | tg
   let popup: Bool
 }
 
@@ -99,12 +102,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   var lockTimer: Timer?
   var hideAfterFullScreen = false
   var placingLights = false
-  var services: [String: Service] = ["wa": Service("wa"), "tg": Service("tg")]
+  var services: [String: Service] = [:] // by account id
   var popups: [Popup] = []
   var viewInfo: [ObjectIdentifier: ViewInfo] = [:]
+  // The same by the pages' script controllers: a page can talk before its web
+  // view is registered, or after the view is gone.
+  var uccInfo: [ObjectIdentifier: ViewInfo] = [:]
   var downloads: [ObjectIdentifier: URL] = [:]
   var updater: Updater!
   var keyMonitor: Any?
+  var viewMenu: NSMenu?
   var notificationsOK = false
 
   let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
@@ -114,8 +121,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }()
   lazy var serviceSource: String = (try? String(contentsOf: uiDir.appendingPathComponent("service.js"), encoding: .utf8)) ?? ""
 
-  func serviceURL(_ id: String) -> URL {
-    URL(string: id == "wa" ? "https://web.whatsapp.com/" : "https://web.telegram.org/\(cfg.telegramVersion)/")!
+  func serviceURL(_ a: Account) -> URL {
+    URL(string: a.type == "wa" ? "https://web.whatsapp.com/" : "https://web.telegram.org/\(a.tgVersion)/")!
+  }
+
+  // The account views in sidebar order.
+  func ordered() -> [Service] { cfg.accounts.compactMap { services[$0.id] } }
+
+  // The name of the account a page belongs to, for window titles and notifications.
+  func title(of info: ViewInfo?) -> String {
+    guard let i = info else { return "Twincxt" }
+    if let a = cfg.account(i.svc) { return cfg.label(a) }
+    return NAMES[i.type] ?? "Twincxt"
   }
 
   func isDark() -> Bool {
@@ -128,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     dlog("start \(version), macOS \(ProcessInfo.processInfo.operatingSystemVersionString), data \(dataDir.path)")
+    dlog("accounts: \(cfg.accounts.map { $0.id + ":" + $0.type }.joined(separator: ",")) active=\(cfg.active) multiSession=\(MULTI_SESSION)")
     let ev = NSAppleEventManager.shared().currentAppleEvent
     let atLogin = (ev?.eventID == AEEventID(kAEOpenApplication)
       && ev?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem))
@@ -155,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       DispatchQueue.main.asyncAfter(deadline: .now() + secs) { [weak self] in self?.smokeFinish() }
     }
     if env["TWINCXT_TEST_POPUP"] != nil { testPopup() }
+    if env["TWINCXT_TEST_ACCOUNTS"] != nil { testAccounts() }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -224,7 +243,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     r.addSubview(sh)
     sh.loadFileURL(uiDir.appendingPathComponent("shell.html"), allowingReadAccessTo: uiDir)
 
-    for id in ["wa", "tg"] { createService(services[id]!) }
+    for a in cfg.accounts {
+      let s = Service(a)
+      services[a.id] = s
+      createService(s)
+    }
     r.onResize = { [weak self] in self?.layout() }
     layout()
     placeTrafficLights()
@@ -272,7 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
   }
 
-  // The visible service is on top; the other stays running underneath the
+  // The visible account is on top; the others stay running underneath the
   // shell so switching is instant and calls keep working.
   func layout() {
     guard let root = root, let shell = shell else { return }
@@ -281,10 +304,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let content = NSRect(x: SIDE_W, y: STRIP_H, width: max(0, b.width - SIDE_W), height: max(0, b.height - STRIP_H))
     var under: [NSView] = []
     var over: [NSView] = []
-    for id in ["wa", "tg"] {
-      guard let v = services[id]?.view else { continue }
+    for s in ordered() {
+      guard let v = s.view else { continue }
       if v.frame != content { v.frame = content }
-      if !settingsOpen && !appLocked && id == cfg.active { over.append(v) } else { under.append(v) }
+      if !settingsOpen && !appLocked && s.id == cfg.active { over.append(v) } else { under.append(v) }
     }
     let order = under + [shell] + over
     if root.subviews != order { root.subviews = order }
@@ -295,7 +318,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     if settingsOpen || appLocked {
       w.makeFirstResponder(shell)
       if appLocked { shellEval("twincxt.focusLock && twincxt.focusLock()") } // ready to type
-    } else if let v = services[cfg.active]?.view { w.makeFirstResponder(v) }
+    } else if let v = services[cfg.active]?.view {
+      w.makeFirstResponder(v)
+    } else {
+      w.makeFirstResponder(shell) // no account: the shell's "add" page
+    }
   }
 
   func showWindow() {
@@ -336,13 +363,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         } else {
           sender.orderOut(nil)
         }
+        // Nobody can see the pages now: a page must not keep the camera on.
+        releaseMedia("all", "window closed")
       } else {
         quit()
       }
       return false
     }
     guard let p = popups.first(where: { $0.window === sender }) else { return true }
-    if p.destroyed || p.closing || p.svc != "wa" || quitting { return true }
+    if p.destroyed || p.closing || services[p.svc]?.acc.type != "wa" || quitting { return true }
     // Closing the call window hands the call back to the main window through
     // WhatsApp's own "Move here". Until WhatsApp has done so the window stays
     // open for the page but invisible to you, so the camera keeps running.
@@ -350,8 +379,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     sender.alphaValue = 0
     sender.ignoresMouseEvents = true
     sender.isExcludedFromWindowsMenu = true
-    dlog("popup: closed by you, asking WhatsApp to move the call back")
-    services["wa"]?.view.evaluateJavaScript(MOVE_HERE_JS) { [weak self] result, _ in
+    dlog("popup: closed by you, asking \(p.svc) to move the call back")
+    services[p.svc]?.view.evaluateJavaScript(MOVE_HERE_JS) { [weak self] result, _ in
       if (result as? Bool) != true { self?.destroyPopup(p) }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.destroyPopup(p) }
@@ -363,6 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let p = popups.remove(at: i)
     p.destroyed = true
     viewInfo.removeValue(forKey: ObjectIdentifier(p.view))
+    uccInfo.removeValue(forKey: ObjectIdentifier(p.view.configuration.userContentController))
     p.view.stopLoading()
     p.view.uiDelegate = nil
     p.view.navigationDelegate = nil
@@ -411,6 +441,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     pushState()
   }
 
+  // Stops the camera, the microphone and screen sharing (kind "all") or only
+  // the camera ("video") in every account page, as if the device had been
+  // unplugged. An account with a call window open keeps its call.
+  func releaseMedia(_ kind: String, _ why: String) {
+    guard cfg.releaseMedia else { return }
+    for s in ordered() {
+      guard let v = s.view else { continue }
+      if popups.contains(where: { $0.svc == s.id && !$0.closing && !$0.destroyed }) { continue }
+      let id = s.id
+      v.evaluateJavaScript("window.twincxtReleaseMedia && window.twincxtReleaseMedia(\(json(kind)))") { r, _ in
+        if let n = (r as? NSNumber)?.intValue, n > 0 { dlog("media: \(id) stopped \(n) tracks (\(why))") }
+      }
+    }
+  }
+
   // ---- shell -------------------------------------------------------------------------
 
   func shellEval(_ js: String) {
@@ -418,22 +463,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }
 
   func pushState() {
+    let accounts: [[String: Any]] = cfg.accounts.map { $0.dict(profile: false) }
     var st: [String: Any] = [
       "platform": "mac",
       "version": version,
+      "accounts": accounts,
       "active": cfg.active,
+      "maxAccounts": MAX_ACCOUNTS,
+      "multiSession": MULTI_SESSION,
       "theme": cfg.theme,
-      "zoom": ["wa": cfg.zoomWa, "tg": cfg.zoomTg],
       "autostart": cfg.autostart,
       "startHidden": cfg.startHidden,
       "closeAction": cfg.closeAction,
-      "notifyWa": cfg.notifyWa,
-      "notifyTg": cfg.notifyTg,
       "badge": cfg.badge,
+      "releaseMedia": cfg.releaseMedia,
       "downloadDir": downloadDir().path,
       "downloadCustom": !cfg.downloadDir.isEmpty,
       "downloadAsk": cfg.downloadAsk,
-      "telegramVersion": cfg.telegramVersion,
       "autoUpdate": cfg.autoUpdate,
       "maximized": window?.isZoomed ?? false,
       "settingsOpen": settingsOpen,
@@ -450,13 +496,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   func pushUnread(_ s: Service) {
     shellEval("twincxt.unread(\(json(s.id)),\(s.unread))")
-    let total = services.values.reduce(0) { $0 + $1.unread }
+    updateBadge()
+  }
+
+  // The Dock badge counts the accounts that are set to be counted.
+  func updateBadge() {
+    let total = cfg.accounts.reduce(0) { n, a in n + (a.badge ? (services[a.id]?.unread ?? 0) : 0) }
     NSApp.dockTile.badgeLabel = cfg.badge && total > 0 ? String(total) : nil
   }
 
   func applyStrip() {
-    guard let s = services[cfg.active] else { return }
-    guard !settingsOpen, !appLocked, let c = s.strip, c.count == 3 else { shellEval("twincxt.strip('', '')"); return }
+    guard !settingsOpen, !appLocked, let s = services[cfg.active], let c = s.strip, c.count == 3 else {
+      shellEval("twincxt.strip('', '')")
+      return
+    }
     let dark = (0.299 * Double(c[0]) + 0.587 * Double(c[1]) + 0.114 * Double(c[2])) / 255 < 0.5
     shellEval("twincxt.strip(\(json("rgb(\(c[0]),\(c[1]),\(c[2]))")),\(json(dark ? "#D1D7DB" : "#3B4A54")))")
   }
@@ -477,6 +530,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     applyStrip()
     focusActive()
     cfg.save()
+  }
+
+  // The next (dir 1) or previous (-1) account in the sidebar, wrapping around.
+  func stepAccount(_ dir: Int, _ source: String) {
+    let list = cfg.accounts
+    if list.isEmpty { return }
+    let n = list.count
+    var j = 0
+    if let i = list.firstIndex(where: { $0.id == cfg.active }) { j = ((i + dir) % n + n) % n }
+    selectService(list[j].id, source)
   }
 
   func toggleSettings(_ on: Bool?) {
@@ -506,7 +569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     case "ready":
       shellReady = true
       pushState()
-      for s in services.values {
+      for s in ordered() {
         pushUnread(s)
         shellEval("twincxt.loading(\(json(s.id)),\(!s.ready))")
       }
@@ -521,6 +584,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       if let d = data as? [String: Any], let id = d["svc"] as? String {
         setZoom(id, (d["value"] as? NSNumber)?.intValue ?? 100)
       }
+    case "account":
+      if let d = data as? [String: Any] { accountMessage(d) }
     case "set":
       if let d = data as? [String: Any], let key = d["key"] as? String { setOption(key, d["value"]) }
     case "action":
@@ -561,8 +626,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }
 
   func setZoom(_ id: String, _ value: Int) {
+    guard let a = cfg.account(id) else { return }
     let z = (50...200).contains(value) ? value : 100
-    if id == "wa" { cfg.zoomWa = z } else { cfg.zoomTg = z }
+    a.zoom = z
     services[id]?.view.pageZoom = CGFloat(z) / 100
     cfg.save()
   }
@@ -581,20 +647,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       let n = Int(s) ?? (value as? NSNumber)?.intValue ?? -1
       if [0, 1, 5, 15].contains(n) { cfg.lockAfter = n }
     case "closeAction": cfg.closeAction = s == "quit" ? "quit" : "tray"
-    case "notifyWa": cfg.notifyWa = b
-    case "notifyTg": cfg.notifyTg = b
+    case "releaseMedia": cfg.releaseMedia = b
     case "downloadAsk": cfg.downloadAsk = b
     case "badge":
       cfg.badge = b
-      if let s = services["wa"] { pushUnread(s) }
+      updateBadge()
     case "autoUpdate":
       cfg.autoUpdate = b
       if b { updater.check(false) }
-    case "telegramVersion":
-      if (s == "a" || s == "k") && s != cfg.telegramVersion {
-        cfg.telegramVersion = s
-        services["tg"]?.view.load(URLRequest(url: serviceURL("tg")))
-      }
     default:
       if BLUR_KEYS.contains(key) {
         cfg.blur[key] = b
@@ -606,30 +666,187 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }
 
   func runAction(_ action: String) {
-    let parts = action.split(separator: ":").map(String.init)
+    let parts = action.split(separator: ":", maxSplits: 1).map(String.init)
     guard parts.count == 2, let s = services[parts[1]], let v = s.view else { return }
-    let id = s.id
-    if parts[0] == "reload" { v.load(URLRequest(url: serviceURL(id))) }
+    let a = s.acc
+    if parts[0] == "reload" { v.load(URLRequest(url: serviceURL(a))) }
     if parts[0] == "reset" {
-      // Sign out: delete everything the site stored, then start again.
+      // Sign out: delete everything the site stored, then start again. The
+      // account stays.
       v.load(URLRequest(url: URL(string: "about:blank")!))
-      let store = WKWebsiteDataStore.default()
-      let types = WKWebsiteDataStore.allWebsiteDataTypes()
-      let domains = id == "wa" ? ["whatsapp.com", "whatsapp.net"] : ["telegram.org"]
-      store.fetchDataRecords(ofTypes: types) { [weak self] records in
-        let mine = records.filter { r in
-          let n = r.displayName.lowercased()
-          return domains.contains { n == $0 || n.hasSuffix("." + $0) }
-        }
-        dlog("reset \(id): removing \(mine.count) data records")
-        store.removeData(ofTypes: types, for: mine) {
-          guard let self = self else { return }
-          s.unread = 0
-          self.pushUnread(s)
-          v.load(URLRequest(url: self.serviceURL(id)))
+      clearData(a, v) { [weak self] in
+        guard let self = self, self.services[a.id] === s else { return } // removed meanwhile
+        s.unread = 0
+        self.pushUnread(s)
+        v.load(URLRequest(url: self.serviceURL(a)))
+      }
+    }
+  }
+
+  // ---- accounts ------------------------------------------------------------------------
+
+  // An account with a data store of its own (macOS 14 and later).
+  func ownStore(_ a: Account) -> Bool { MULTI_SESSION && UUID(uuidString: a.profile) != nil }
+
+  func dataStore(_ a: Account) -> WKWebsiteDataStore {
+    if #available(macOS 14.0, *), let id = UUID(uuidString: a.profile) { return WKWebsiteDataStore(forIdentifier: id) }
+    return .default()
+  }
+
+  // Deletes what an account's site stored. Its own data store is emptied
+  // completely; in the shared default store only that service's sites are
+  // (the default store holds at most one account per service).
+  func clearData(_ a: Account, _ v: WKWebView, _ done: @escaping () -> Void) {
+    let store = v.configuration.websiteDataStore
+    let types = WKWebsiteDataStore.allWebsiteDataTypes()
+    let id = a.id
+    if ownStore(a) {
+      dlog("reset \(id): emptying its data store")
+      store.removeData(ofTypes: types, modifiedSince: Date(timeIntervalSince1970: 0)) { done() }
+      return
+    }
+    let domains = a.type == "wa" ? ["whatsapp.com", "whatsapp.net"] : ["telegram.org"]
+    store.fetchDataRecords(ofTypes: types) { records in
+      let mine = records.filter { r in
+        let n = r.displayName.lowercased()
+        return domains.contains { n == $0 || n.hasSuffix("." + $0) }
+      }
+      dlog("reset \(id): removing \(mine.count) data records")
+      store.removeData(ofTypes: types, for: mine) { done() }
+    }
+  }
+
+  // The shell's "account" messages: {op:"add"|"remove"|"move"|"set", …}.
+  func accountMessage(_ d: [String: Any]) {
+    let id = d["id"] as? String ?? ""
+    switch d["op"] as? String ?? "" {
+    case "add": addAccount(d["type"] as? String ?? "", d["name"] as? String ?? "")
+    case "remove": removeAccount(id)
+    case "move": moveAccount(id, (d["dir"] as? NSNumber)?.intValue ?? 0)
+    case "set": setAccount(id, d["key"] as? String ?? "", d["value"])
+    default: break
+    }
+  }
+
+  // Labels, the View menu, the call windows' titles and the badge follow the
+  // account list.
+  func accountsChanged() {
+    buildViewMenu()
+    for p in popups { p.window.title = title(of: viewInfo[ObjectIdentifier(p.view)]) }
+    updateBadge()
+    cfg.save()
+    pushState()
+  }
+
+  func addAccount(_ type: String, _ name: String) {
+    guard ACCOUNT_TYPES.contains(type), !appLocked, !updateLocked else { pushState(); return }
+    if cfg.accounts.count >= MAX_ACCOUNTS {
+      dlog("account: not added, already \(MAX_ACCOUNTS)")
+      pushState()
+      return
+    }
+    if !MULTI_SESSION && cfg.accounts.contains(where: { $0.type == type }) {
+      // Before macOS 14 every page shares one data store: a second login
+      // to the same service would replace the first.
+      dlog("account: not added, a second \(type) account needs macOS 14")
+      pushState()
+      return
+    }
+    let a = cfg.newAccount(type, name)
+    cfg.accounts.append(a)
+    dlog("account: added \(a.id) (\(type))")
+    let s = Service(a)
+    services[a.id] = s
+    createService(s)
+    cfg.active = a.id
+    settingsOpen = false
+    layout()
+    applyStrip()
+    focusActive()
+    accountsChanged()
+  }
+
+  func removeAccount(_ id: String) {
+    guard let i = cfg.accounts.firstIndex(where: { $0.id == id }) else { return }
+    let a = cfg.accounts.remove(at: i)
+    dlog("account: removing \(id) (\(a.type))")
+    if cfg.active == id {
+      // The neighbour takes its place: the next one, else the one before.
+      cfg.active = cfg.accounts.isEmpty ? "" : cfg.accounts[min(i, cfg.accounts.count - 1)].id
+    }
+    for p in popups where p.svc == id { destroyPopup(p) }
+    if let s = services.removeValue(forKey: id) { retire(s) }
+    layout()
+    applyStrip()
+    focusActive()
+    accountsChanged()
+  }
+
+  // Signs a removed account out and lets its page go. Its own data store is
+  // emptied first (so nothing stays behind if deleting it fails), then
+  // deleted once no page uses it.
+  func retire(_ s: Service) {
+    guard let v = s.view else { return }
+    let a = s.acc
+    s.titleObs?.invalidate()
+    s.titleObs = nil
+    s.view = nil
+    viewInfo.removeValue(forKey: ObjectIdentifier(v))
+    uccInfo.removeValue(forKey: ObjectIdentifier(v.configuration.userContentController))
+    v.removeFromSuperview()
+    v.navigationDelegate = nil
+    v.uiDelegate = nil
+    v.load(URLRequest(url: URL(string: "about:blank")!)) // the camera, the microphone and sounds stop at once
+    let uuid = ownStore(a) ? UUID(uuidString: a.profile) : nil
+    clearData(a, v) { [weak self] in
+      v.stopLoading() // the last use of the page: it goes with this closure
+      guard let uuid = uuid else { return }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.removeStore(uuid, 3) }
+    }
+  }
+
+  // Deletes an account's data store from disk. WebKit refuses while a page
+  // (or its web process) still uses it, so it is tried again a little later.
+  func removeStore(_ uuid: UUID, _ tries: Int) {
+    guard #available(macOS 14.0, *) else { return }
+    WKWebsiteDataStore.remove(forIdentifier: uuid) { [weak self] err in
+      DispatchQueue.main.async {
+        guard let err = err else { dlog("account: data store \(uuid.uuidString) deleted"); return }
+        dlog("account: deleting data store \(uuid.uuidString) failed: \(err.localizedDescription)")
+        if tries > 1 {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.removeStore(uuid, tries - 1) }
         }
       }
     }
+  }
+
+  func moveAccount(_ id: String, _ dir: Int) {
+    guard dir != 0, let i = cfg.accounts.firstIndex(where: { $0.id == id }) else { return }
+    let j = i + (dir < 0 ? -1 : 1)
+    guard j >= 0, j < cfg.accounts.count else { return }
+    cfg.accounts.swapAt(i, j)
+    layout()
+    accountsChanged()
+  }
+
+  func setAccount(_ id: String, _ key: String, _ value: Any?) {
+    guard let a = cfg.account(id) else { return }
+    let b = (value as? NSNumber)?.boolValue ?? false
+    switch key {
+    case "name": a.name = cleanName(value as? String ?? "")
+    case "notify": a.notify = b
+    case "preview": a.preview = b
+    case "badge": a.badge = b
+    case "tgVersion":
+      let v = value as? String ?? ""
+      guard a.type == "tg", v == "a" || v == "k" else { pushState(); return }
+      if v != a.tgVersion {
+        a.tgVersion = v
+        services[id]?.view.load(URLRequest(url: serviceURL(a)))
+      }
+    default: return
+    }
+    accountsChanged()
   }
 
   func privacyJS() -> String {
@@ -652,13 +869,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   // ---- services ------------------------------------------------------------------------
 
-  func serviceUCC(_ svc: String, popup: Bool) -> WKUserContentController {
+  // service.js wants the service (wa | tg), not the account.
+  func serviceUCC(_ info: ViewInfo) -> WKUserContentController {
     let u = WKUserContentController()
-    let code = serviceSource.replacingOccurrences(of: "__SVC__", with: svc)
-      .replacingOccurrences(of: "__POPUP__", with: popup ? "true" : "false")
+    let code = serviceSource.replacingOccurrences(of: "__SVC__", with: info.type)
+      .replacingOccurrences(of: "__POPUP__", with: info.popup ? "true" : "false")
     u.addUserScript(WKUserScript(source: BRIDGE_JS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
     u.addUserScript(WKUserScript(source: code, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-    u.add(ScriptProxy(self), name: "twincxtService")
+    u.addUserScript(WKUserScript(source: MENU_JS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    let proxy = ScriptProxy(self)
+    u.add(proxy, name: "twincxtService")
+    u.add(proxy, name: "twincxtMenu")
+    uccInfo[ObjectIdentifier(u)] = info
     return u
   }
 
@@ -668,32 +890,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     v.uiDelegate = self
     v.allowsBackForwardNavigationGestures = false
     v.allowsMagnification = false
+    (v as? AccountWebView)?.allowInspect = debugOn
     if #available(macOS 13.3, *) { v.isInspectable = debugOn }
   }
 
   func createService(_ s: Service) {
+    let a = s.acc
+    let info = ViewInfo(svc: a.id, type: a.type, popup: false)
     let c = WKWebViewConfiguration()
-    c.websiteDataStore = .default() // logins survive restarts
-    c.userContentController = serviceUCC(s.id, popup: false)
+    c.websiteDataStore = dataStore(a) // logins survive restarts, each account in its own store (macOS 14+)
+    c.userContentController = serviceUCC(info)
     c.preferences.javaScriptCanOpenWindowsAutomatically = true
     if #available(macOS 12.3, *) { c.preferences.isElementFullscreenEnabled = true }
     c.mediaTypesRequiringUserActionForPlayback = []
-    let v = WKWebView(frame: .zero, configuration: c)
+    let v = AccountWebView(frame: .zero, configuration: c)
     configure(v)
     v.setValue(false, forKey: "drawsBackground")
-    v.pageZoom = CGFloat(s.id == "wa" ? cfg.zoomWa : cfg.zoomTg) / 100
+    v.pageZoom = CGFloat(a.zoom) / 100
     s.view = v
-    viewInfo[ObjectIdentifier(v)] = ViewInfo(svc: s.id, popup: false)
+    viewInfo[ObjectIdentifier(v)] = info
     s.titleObs = v.observe(\.title, options: [.new]) { [weak self] _, _ in
       DispatchQueue.main.async { self?.titleChanged(s) }
     }
     root.addSubview(v)
-    v.load(URLRequest(url: serviceURL(s.id)))
+    v.load(URLRequest(url: serviceURL(a)))
   }
 
   // Unread count from the page title: "(3) WhatsApp".
   func titleChanged(_ s: Service) {
-    let title = s.view.title ?? ""
+    guard let v = s.view else { return } // removed
+    let title = v.title ?? ""
     var n = 0
     if let re = try? NSRegularExpression(pattern: "\\((\\d+)\\)"),
        let m = re.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)) {
@@ -710,13 +936,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     return services[i.svc]
   }
 
+  func info(of v: WKWebView) -> ViewInfo? {
+    viewInfo[ObjectIdentifier(v)] ?? uccInfo[ObjectIdentifier(v.configuration.userContentController)]
+  }
+
   func userContentController(_ u: WKUserContentController, didReceive m: WKScriptMessage) {
     guard let raw = m.body as? String else { return }
     if m.name == "twincxt" { handleShell(raw); return }
-    // A call window's page may talk before it is registered: treat an unknown
-    // page as a WhatsApp call window.
-    let info = m.webView.flatMap { viewInfo[ObjectIdentifier($0)] } ?? ViewInfo(svc: "wa", popup: true)
-    guard let msg = parseJSON(raw), let type = msg["type"] as? String, let s = services[info.svc] else { return }
+    if m.name == "twincxtMenu" { (m.webView as? AccountWebView)?.menuLink = raw; return }
+    // A call window's page may talk before its view is registered: its
+    // script controller says which account it belongs to.
+    let found = m.webView.flatMap { viewInfo[ObjectIdentifier($0)] } ?? uccInfo[ObjectIdentifier(u)]
+    guard let info = found, let msg = parseJSON(raw), let type = msg["type"] as? String,
+          let s = services[info.svc] else { return }
     dlog("\(info.svc)\(info.popup ? " popup" : ""): \(raw.prefix(300))")
     switch type {
     case "frame" where !info.popup:
@@ -728,7 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     case "notify":
       notifyMessage(s, msg["title"] as? String ?? "", msg["body"] as? String ?? "")
     default:
-      break // popupBlocked: logged above
+      break // popupBlocked, mediaReleased: logged above
     }
   }
 
@@ -795,7 +1027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     dlog("\(s.id): loaded \(webView.url?.absoluteString ?? "")")
     s.ready = true
     shellEval("twincxt.loading(\(json(s.id)),false)")
-    webView.pageZoom = CGFloat(s.id == "wa" ? cfg.zoomWa : cfg.zoomTg) / 100
+    webView.pageZoom = CGFloat(s.acc.zoom) / 100
     applyPrivacy(webView)
   }
 
@@ -820,7 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       shellReady = false
       webView.loadFileURL(uiDir.appendingPathComponent("shell.html"), allowingReadAccessTo: uiDir)
     } else if let s = service(of: webView) {
-      webView.load(URLRequest(url: serviceURL(s.id)))
+      webView.load(URLRequest(url: serviceURL(s.acc)))
     } else {
       webView.reload()
     }
@@ -828,13 +1060,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   // ---- popups (WhatsApp's call window) and new windows --------------------------------------
 
+  // The new window gets the opener's configuration, so its data store too:
+  // a call window belongs to the account that opened it.
   func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
     let url = navigationAction.request.url
     let s = url?.absoluteString ?? ""
     if trusted(url) || s.isEmpty || s.hasPrefix("about:") {
-      let svc = viewInfo[ObjectIdentifier(webView)]?.svc ?? "wa"
-      return openPopup(configuration, svc: svc, features: windowFeatures)
+      guard let opener = info(of: webView) else { return nil }
+      return openPopup(configuration, svc: opener.svc, type: opener.type, features: windowFeatures)
     }
     if let u = url, ["http", "https", "mailto", "tel"].contains(u.scheme?.lowercased() ?? "") {
       NSWorkspace.shared.open(u)
@@ -842,8 +1076,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     return nil
   }
 
-  func openPopup(_ configuration: WKWebViewConfiguration, svc: String, features: WKWindowFeatures) -> WKWebView {
-    configuration.userContentController = serviceUCC(svc, popup: true)
+  func openPopup(_ configuration: WKWebViewConfiguration, svc: String, type: String, features: WKWindowFeatures) -> WKWebView {
+    let info = ViewInfo(svc: svc, type: type, popup: true)
+    configuration.userContentController = serviceUCC(info)
     var w = features.width?.doubleValue ?? 0
     var h = features.height?.doubleValue ?? 0
     if w < 200 { w = 960 }
@@ -851,16 +1086,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
                        styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     win.isReleasedWhenClosed = false
-    win.title = NAMES[svc] ?? "Twincxt"
+    win.title = title(of: info)
     win.minSize = NSSize(width: 360, height: 300)
     win.tabbingMode = .disallowed
     win.delegate = self
-    let v = WKWebView(frame: NSRect(x: 0, y: 0, width: w, height: h), configuration: configuration)
+    let v = AccountWebView(frame: NSRect(x: 0, y: 0, width: w, height: h), configuration: configuration)
     configure(v)
     v.autoresizingMask = [.width, .height]
     win.contentView = v
     popups.append(Popup(svc: svc, window: win, view: v))
-    viewInfo[ObjectIdentifier(v)] = ViewInfo(svc: svc, popup: true)
+    viewInfo[ObjectIdentifier(v)] = info
     win.center()
     win.makeKeyAndOrderFront(nil)
     dlog("popup: opened for \(svc)")
@@ -1029,9 +1264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   func downloadDidFinish(_ download: WKDownload) {
     guard let target = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
-    // Say which service the file came from, like its message notifications.
-    let svc = download.webView.flatMap { viewInfo[ObjectIdentifier($0)]?.svc } ?? ""
-    post(title: NAMES[svc] ?? "Twincxt", body: "Download complete: \(target.lastPathComponent)", info: ["reveal": target.path])
+    // Say which account the file came from, like its message notifications.
+    let from = download.webView.flatMap { viewInfo[ObjectIdentifier($0)] }
+    post(title: title(of: from), body: "Download complete: \(target.lastPathComponent)", info: ["reveal": target.path])
   }
 
   func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
@@ -1065,14 +1300,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }
 
   func notifyMessage(_ s: Service, _ title: String, _ body: String) {
-    if (s.id == "wa" && !cfg.notifyWa) || (s.id == "tg" && !cfg.notifyTg) { return }
+    let a = s.acc
+    if !a.notify { return }
     let focused = window.isVisible && window.isKeyWindow && NSApp.isActive && !window.isMiniaturized
     if focused && s.id == cfg.active && !settingsOpen { return } // already looking at it
-    var title = title.isEmpty ? (NAMES[s.id] ?? "Twincxt") : title
+    let name = cfg.label(a)
+    var title = title.isEmpty ? name : title
     var body = body
-    if appLocked {
-      // Locked: say that something arrived, not what.
-      title = NAMES[s.id] ?? "Twincxt"
+    if appLocked || !a.preview {
+      // Locked, or the account hides message text: say that something
+      // arrived, not what.
+      title = name
       body = "New message"
     }
     post(title: title, body: body, info: ["svc": s.id])
@@ -1098,7 +1336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       if let path = reveal {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
       } else if let svc = svc {
-        me.selectService(svc, "notification")
+        me.selectService(svc, "notification") // nothing when the account is gone
         me.showWindow()
       } else if settings {
         me.toggleSettings(true)
@@ -1132,14 +1370,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   // ---- menu bar and shortcuts --------------------------------------------------------------------------
 
+  func menuItem(_ title: String, _ action: Selector?, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command,
+                _ target: AnyObject? = nil) -> NSMenuItem {
+    let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+    i.keyEquivalentModifierMask = mods
+    i.target = target
+    return i
+  }
+
   func buildMenu() {
-    func item(_ title: String, _ action: Selector?, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command,
-              _ target: AnyObject? = nil) -> NSMenuItem {
-      let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
-      i.keyEquivalentModifierMask = mods
-      i.target = target
-      return i
-    }
+    let item = menuItem
     func sub(_ title: String, _ items: [NSMenuItem]) -> (NSMenuItem, NSMenu) {
       let m = NSMenu(title: title)
       for i in items { m.addItem(i) }
@@ -1156,7 +1396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     NSApp.servicesMenu = servicesMenu
 
     main.addItem(sub("Twincxt", [
-      item("About Twincxt", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+      item("About Twincxt", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), "", .command, nil),
       item("Check for Updates…", #selector(menuCheckUpdates(_:)), "", .command, self),
       sep(),
       item("Settings…", #selector(menuSettings(_:)), ",", .command, self),
@@ -1164,43 +1404,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       sep(),
       servicesItem,
       sep(),
-      item("Hide Twincxt", #selector(NSApplication.hide(_:)), "h"),
-      item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
-      item("Show All", #selector(NSApplication.unhideAllApplications(_:))),
+      item("Hide Twincxt", #selector(NSApplication.hide(_:)), "h", .command, nil),
+      item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option], nil),
+      item("Show All", #selector(NSApplication.unhideAllApplications(_:)), "", .command, nil),
       sep(),
       item("Quit Twincxt", #selector(menuQuit(_:)), "q", .command, self),
     ]).0)
 
     main.addItem(sub("Edit", [
-      item("Undo", Selector(("undo:")), "z"),
-      item("Redo", Selector(("redo:")), "z", [.command, .shift]),
+      item("Undo", Selector(("undo:")), "z", .command, nil),
+      item("Redo", Selector(("redo:")), "z", [.command, .shift], nil),
       sep(),
-      item("Cut", #selector(NSText.cut(_:)), "x"),
-      item("Copy", #selector(NSText.copy(_:)), "c"),
-      item("Paste", #selector(NSText.paste(_:)), "v"),
-      item("Paste and Match Style", #selector(NSTextView.pasteAsPlainText(_:)), "v", [.command, .option, .shift]),
-      item("Select All", #selector(NSText.selectAll(_:)), "a"),
+      item("Cut", #selector(NSText.cut(_:)), "x", .command, nil),
+      item("Copy", #selector(NSText.copy(_:)), "c", .command, nil),
+      item("Paste", #selector(NSText.paste(_:)), "v", .command, nil),
+      item("Paste and Match Style", #selector(NSTextView.pasteAsPlainText(_:)), "v", [.command, .option, .shift], nil),
+      item("Select All", #selector(NSText.selectAll(_:)), "a", .command, nil),
     ]).0)
 
-    main.addItem(sub("View", [
-      item("WhatsApp", #selector(menuWhatsApp(_:)), "1", .command, self),
-      item("Telegram", #selector(menuTelegram(_:)), "2", .command, self),
-      item("Switch Service", #selector(menuSwitch(_:)), "\t", .control, self),
-      sep(),
-      item("Zoom In", #selector(menuZoomIn(_:)), "=", .command, self),
-      item("Zoom Out", #selector(menuZoomOut(_:)), "-", .command, self),
-      item("Actual Size", #selector(menuZoomReset(_:)), "0", .command, self),
-      sep(),
-      item("Reload", #selector(menuReload(_:)), "r", .command, self),
-      item("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
-    ]).0)
+    // View: the accounts and the active account's zoom; filled by buildViewMenu.
+    let (viewItem, view) = sub("View", [])
+    viewMenu = view
+    main.addItem(viewItem)
+    buildViewMenu()
 
     let (windowItem, windowMenu) = sub("Window", [
-      item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
-      item("Zoom", #selector(NSWindow.performZoom(_:))),
+      item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", .command, nil),
+      item("Zoom", #selector(NSWindow.performZoom(_:)), "", .command, nil),
       item("Close Window", #selector(menuClose(_:)), "w", .command, self),
       sep(),
-      item("Bring All to Front", #selector(NSApplication.arrangeInFront(_:))),
+      item("Bring All to Front", #selector(NSApplication.arrangeInFront(_:)), "", .command, nil),
     ])
     main.addItem(windowItem)
     NSApp.windowsMenu = windowMenu
@@ -1212,6 +1445,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     NSApp.helpMenu = helpMenu
 
     NSApp.mainMenu = main
+  }
+
+  // Rebuilt whenever the accounts or their names change.
+  func buildViewMenu() {
+    guard let m = viewMenu else { return }
+    m.removeAllItems()
+    for (i, a) in cfg.accounts.enumerated() {
+      let it = menuItem(cfg.label(a), #selector(menuAccount(_:)), i < 9 ? String(i + 1) : "", .command, self)
+      it.representedObject = a.id
+      m.addItem(it)
+    }
+    if !cfg.accounts.isEmpty { m.addItem(NSMenuItem.separator()) }
+    m.addItem(menuItem("Next Account", #selector(menuNextAccount(_:)), "\t", .control, self))
+    m.addItem(menuItem("Previous Account", #selector(menuPreviousAccount(_:)), "\t", [.control, .shift], self))
+    m.addItem(NSMenuItem.separator())
+    m.addItem(menuItem("Zoom In", #selector(menuZoomIn(_:)), "=", .command, self))
+    m.addItem(menuItem("Zoom Out", #selector(menuZoomOut(_:)), "-", .command, self))
+    m.addItem(menuItem("Actual Size", #selector(menuZoomReset(_:)), "0", .command, self))
+    m.addItem(NSMenuItem.separator())
+    m.addItem(menuItem("Reload", #selector(menuReload(_:)), "r", .command, self))
+    m.addItem(menuItem("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control], nil))
   }
 
   @objc func menuCheckUpdates(_ sender: Any?) {
@@ -1231,17 +1485,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
     switch item.action {
     case #selector(menuLock(_:)): return cfg.lockEnabled && !appLocked
-    case #selector(menuWhatsApp(_:)), #selector(menuTelegram(_:)), #selector(menuSwitch(_:)),
-         #selector(menuSettings(_:)), #selector(menuZoomIn(_:)), #selector(menuZoomOut(_:)), #selector(menuZoomReset(_:)):
+    case #selector(menuAccount(_:)):
+      let id = item.representedObject as? String ?? ""
+      item.state = (id == cfg.active && !settingsOpen) ? .on : .off
+      return !appLocked
+    case #selector(menuNextAccount(_:)), #selector(menuPreviousAccount(_:)):
+      return !appLocked && !cfg.accounts.isEmpty
+    case #selector(menuZoomIn(_:)), #selector(menuZoomOut(_:)), #selector(menuZoomReset(_:)), #selector(menuReload(_:)):
+      return !appLocked && services[cfg.active] != nil
+    case #selector(menuSettings(_:)):
       return !appLocked
     default: return true
     }
   }
 
   @objc func menuQuit(_ sender: Any?) { quit() }
-  @objc func menuWhatsApp(_ sender: Any?) { selectService("wa", "menu") }
-  @objc func menuTelegram(_ sender: Any?) { selectService("tg", "menu") }
-  @objc func menuSwitch(_ sender: Any?) { selectService(cfg.active == "wa" ? "tg" : "wa", "menu") }
+  @objc func menuAccount(_ sender: Any?) {
+    if let id = (sender as? NSMenuItem)?.representedObject as? String { selectService(id, "menu") }
+  }
+  @objc func menuNextAccount(_ sender: Any?) { stepAccount(1, "menu") }
+  @objc func menuPreviousAccount(_ sender: Any?) { stepAccount(-1, "menu") }
   @objc func menuZoomIn(_ sender: Any?) { zoomBy(1) }
   @objc func menuZoomOut(_ sender: Any?) { zoomBy(-1) }
   @objc func menuZoomReset(_ sender: Any?) { zoomBy(0) }
@@ -1256,16 +1519,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }
 
   func zoomBy(_ dir: Int) {
+    guard let a = cfg.account(cfg.active) else { return }
     let steps = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]
-    let id = cfg.active
-    let cur = id == "wa" ? cfg.zoomWa : cfg.zoomTg
-    let i = steps.firstIndex(of: cur) ?? 5
-    setZoom(id, dir == 0 ? 100 : steps[max(0, min(steps.count - 1, i + dir))])
+    let i = steps.firstIndex(of: a.zoom) ?? 5
+    setZoom(a.id, dir == 0 ? 100 : steps[max(0, min(steps.count - 1, i + dir))])
     pushState()
   }
 
+  // ⌘1 … ⌘9 → 1 … 9, else 0.
+  func commandDigit(_ e: NSEvent) -> Int {
+    guard let c = e.charactersIgnoringModifiers, c.count == 1, let n = Int(c), (1...9).contains(n) else { return 0 }
+    return n
+  }
+
   // Shortcuts that must work while a page has focus (the page could otherwise
-  // take them): ⌃Tab switches, ⌘1 / ⌘2 select, ⌘, toggles settings.
+  // take them): ⌃Tab / ⌃⇧Tab step through the accounts, ⌘1 … ⌘9 select one,
+  // ⌘, toggles settings.
   func installKeyMonitor() {
     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
       guard let self = self, e.window === self.window else { return e }
@@ -1277,19 +1546,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       if self.appLocked {
         // Locked: the switching shortcuts do nothing.
         if e.keyCode == 48 && flags.contains(.control) { return nil }
-        if flags == .command && ["1", "2", ","].contains(e.charactersIgnoringModifiers ?? "") { return nil }
+        if flags == .command && (e.charactersIgnoringModifiers == "," || self.commandDigit(e) > 0) { return nil }
         return e
       }
       if e.keyCode == 48 && flags.contains(.control) { // Tab
-        self.selectService(self.cfg.active == "wa" ? "tg" : "wa", "Ctrl+Tab")
+        self.stepAccount(flags.contains(.shift) ? -1 : 1, "Ctrl+Tab")
         return nil
       }
       if flags == .command {
-        switch e.charactersIgnoringModifiers {
-        case "1": self.selectService("wa", "shortcut"); return nil
-        case "2": self.selectService("tg", "shortcut"); return nil
-        case ",": self.toggleSettings(nil); return nil
-        default: break
+        let n = self.commandDigit(e)
+        if n > 0 {
+          if n <= self.cfg.accounts.count { self.selectService(self.cfg.accounts[n - 1].id, "shortcut") }
+          return nil
+        }
+        if e.charactersIgnoringModifiers == "," {
+          self.toggleSettings(nil)
+          return nil
         }
       }
       return e
@@ -1325,16 +1597,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       ("corner", 60, 30), ("strip", 300, 19), ("strip-zoom", width - 40, 19),
       ("sidebar", 38, 200), ("content", 500, 300),
     ]
+    let views = ordered().compactMap { $0.view }
     for (name, x, top) in points {
       let p = NSPoint(x: x, y: frameView.isFlipped ? top : frameView.bounds.height - top)
       let hit = frameView.hitTest(p)
       let inShell = hit.map { $0 === shell || $0.isDescendant(of: shell) } ?? false
-      let inService = services.values.contains { s in hit.map { $0 === s.view || $0.isDescendant(of: s.view) } ?? false }
+      let inService = views.contains { v in hit.map { $0 === v || $0.isDescendant(of: v) } ?? false }
       let drag = shell.inDragRegion(NSPoint(x: x, y: w.frame.height - top))
       dlog("smoke: hit \(name) (\(x),\(top)) -> \(hit.map { String(describing: type(of: $0)) } ?? "nil") shell=\(inShell) service=\(inService) drag=\(drag)")
     }
-    for s in services.values {
-      dlog("smoke: \(s.id) url=\(s.view.url?.absoluteString ?? "") title=\(s.view.title ?? "") ready=\(s.ready) unread=\(s.unread)")
+    for s in ordered() {
+      dlog("smoke: \(s.id) (\(s.acc.type)) url=\(s.view?.url?.absoluteString ?? "") title=\(s.view?.title ?? "") ready=\(s.ready) unread=\(s.unread)")
     }
     dlog("smoke: shellReady=\(shellReady) regions=\(shell.dragRects) nodrag=\(shell.noDragRects.count)")
   }
@@ -1363,7 +1636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       guard let self = self else { return }
       let p = (path as NSString).deletingPathExtension + "-settings.png"
       self.capture(p)
-      self.selectService("tg", "smoke")
+      if let tg = self.cfg.accounts.first(where: { $0.type == "tg" }) { self.selectService(tg.id, "smoke") }
       DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
         self.capture((path as NSString).deletingPathExtension + "-telegram.png")
         self.quit()
@@ -1372,10 +1645,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   }
 
   // TWINCXT_TEST_POPUP=1: opens a call-like window from a "Move to new window"
-  // button, then closes it the way the window's close button would.
+  // button in the first WhatsApp account, then closes it the way the window's
+  // close button would.
   func testPopup() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-      guard let self = self, let v = self.services["wa"]?.view else { return }
+      guard let self = self, let wa = self.cfg.accounts.first(where: { $0.type == "wa" }),
+            let v = self.services[wa.id]?.view else { return }
       let js = """
       (function(){
         var b=document.createElement('button');b.setAttribute('aria-label','Move to new window');
@@ -1391,6 +1666,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         dlog("test: popups open = \(self.popups.count)")
         for p in self.popups { p.window.performClose(nil) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { dlog("test: popups after close = \(self.popups.count)") }
+      }
+    }
+  }
+
+  // TWINCXT_TEST_ACCOUNTS=1: adds a second Telegram account (macOS 14+), then
+  // removes it again, which deletes its data store.
+  func testAccounts() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+      guard let self = self else { return }
+      let before = self.cfg.active
+      let known = Set(self.cfg.accounts.map { $0.id })
+      self.addAccount("tg", "Test")
+      let added = self.cfg.accounts.first(where: { !known.contains($0.id) })
+      dlog("test: accounts after add = \(self.cfg.accounts.count) multiSession=\(MULTI_SESSION) active=\(self.cfg.active)")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+        if let a = added { self.removeAccount(a.id) }
+        self.selectService(before, "test")
+        dlog("test: accounts after remove = \(self.cfg.accounts.count) active=\(self.cfg.active)")
       }
     }
   }

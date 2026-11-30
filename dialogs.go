@@ -163,11 +163,11 @@ func (a *app) onDownloadMessage(cmd string) {
 func (a *app) startDownload(svcID, suggested string, finish func(path string, cancel bool)) {
 	name := filepath.Base(suggested)
 	notify := func(p string) {
-		svcName := "Twincxt"
-		if s := a.svc(svcID); s != nil {
-			svcName = s.name
+		svcName, icon := "Twincxt", appIconPath()
+		if acc := a.account(svcID); acc != nil {
+			svcName, icon = a.label(acc), serviceIconPath(acc.Type)
 		}
-		watchDownload(p, svcName, serviceIconPath(svcID))
+		watchDownload(p, svcName, icon)
 	}
 	if !a.cfg.DownloadAsk {
 		p := uniquePath(a.downloadDir(), name)

@@ -1,6 +1,7 @@
 # Twincxt
 
-WhatsApp Web and Telegram Web in one window, for Windows, macOS and Linux.
+Up to five WhatsApp Web and Telegram Web accounts in one window, for Windows,
+macOS and Linux.
 
 - **Windows**: native Go + Microsoft Edge WebView2 app (about 4 MB installer).
 - **macOS**: native Swift + AppKit + WKWebView app (one universal app for Apple
@@ -14,20 +15,32 @@ All three share the same interface (`ui/shell.html`) and page script
 
 ## Features
 
-- One window, sidebar split in two: WhatsApp on top, Telegram below.
-- Both stay signed in and running; unread counts on each half, in the tray / Dock.
+- One window, one sidebar button per account: 1 to 5 accounts, WhatsApp or
+  Telegram in any mix (three WhatsApp accounts is fine). Add with **+**, remove
+  or reorder in Settings → Accounts; right-click a sidebar button for its settings.
+- Every account is signed in on its own (its own WebView2 profile / Electron
+  partition / WKWebsiteDataStore). On macOS 12 and 13 there can be only one
+  account per service; a second needs macOS 14.
+- All accounts stay signed in and running; unread counts on each button, in the
+  tray / Dock.
+- Per account: name, zoom, notifications on/off, message text in notifications,
+  counted in the badge or not, Telegram Web A/K, reload, sign out, remove.
 - Calls stay in the main window; a separate call window opens only from WhatsApp's
   "Move to new window", and closing it hands the call (and camera) back.
 - Notifications: system notifications, and an unread badge on the taskbar / Dock
   icon, or both.
-- Shortcuts: `Ctrl+Tab` switches; `Alt+1` / `Alt+2` (macOS `⌘1` / `⌘2`); settings
-  `Ctrl+,` (macOS `⌘,`).
-- Settings: theme, zoom per service, open at sign-in, start hidden, close to tray,
-  notifications, Telegram Web A/K, reload or sign out per service, updates.
+- Shortcuts: `Ctrl+Tab` / `Ctrl+Shift+Tab` next / previous account; `Alt+1`…`Alt+5`
+  (macOS `⌘1`…`⌘5`); settings `Ctrl+,` (macOS `⌘,`).
+- Settings: theme, open at sign-in, start hidden, close to tray, downloads, updates.
 - Privacy: blur messages, chat previews, names, profile photos and media until
-  you point at them.
-- App lock: a PIN (stored as a PBKDF2 hash) on start or after 1, 5 or 15
-  minutes away; "Forgot PIN?" signs out of both services and removes it.
+  you point at them. Closing the window to the tray turns off the camera, the
+  microphone and screen sharing of every account (can be turned off); locking
+  turns off camera and screen sharing.
+- The right-click menu has only what works in a chat app: editing, spelling,
+  copy text or a picture, and copy real web links — no "copy image address" for
+  private media, no browser entries.
+- App lock: a PIN or password (stored as a PBKDF2 hash) on start or after 1, 5
+  or 15 minutes away; "Forgot PIN?" signs out of every account and removes it.
 - Built-in updater (below).
 
 ## Install
@@ -72,7 +85,7 @@ Twincxt checks the latest GitHub release when it starts and every 6 hours
 
 **Minimum version.** A release whose notes contain `<!-- twincxt-min: x.y.z -->`
 must be installed by every older version: it cannot be skipped, downloads at once,
-and WhatsApp and Telegram stay locked until it is installed.
+and every account stays locked until it is installed.
 
 ## Releasing
 
@@ -95,7 +108,7 @@ Debugging: `TWINCXT_DEBUG=1` writes `debug.log` in the data folder.
 ## Project files
 
 - `ui/shell.html`, `ui/service.js`, `ui/icons/`: shared interface and page script.
-- Windows: `main.go`, `app.go`, `webview2.go`, `winapi.go`, `updater.go`,
+- Windows: `main.go`, `app.go`, `accounts.go`, `webview2.go`, `winapi.go`, `updater.go`,
   `notify.go`, `config.go`, `scripts.go`, `installer.iss`, `build.ps1`,
   `gen_icon.py`, `gen_resources.py`.
 - macOS: `macos/` (`Sources/*.swift`, `Info.plist`, `build.sh`).

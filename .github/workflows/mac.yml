@@ -63,10 +63,12 @@ jobs:
       - name: Self-test (app lock PIN hashing)
         run: TWINCXT_SELFTEST=1 build/mac/Twincxt.app/Contents/MacOS/Twincxt
 
+      # No config yet: WhatsApp and Telegram as the first two accounts. A third
+      # (Telegram, its own data store) is added and removed again on the way.
       - name: Start it
         run: |
           app=build/mac/Twincxt.app
-          export TWINCXT_SMOKE=40 TWINCXT_DEBUG=1 TWINCXT_USERDATA="$RUNNER_TEMP/twincxt-data"
+          export TWINCXT_SMOKE=40 TWINCXT_DEBUG=1 TWINCXT_USERDATA="$RUNNER_TEMP/twincxt-data" TWINCXT_TEST_ACCOUNTS=1
           export TWINCXT_SMOKE_SHOT="$PWD/mac-window.png"
           "$app/Contents/MacOS/Twincxt" > app.log 2>&1 &
           pid=$!
@@ -76,6 +78,9 @@ jobs:
           kill $pid 2>/dev/null || true
           echo "--- app output"; tail -n 80 app.log || true
           ls -la mac-*.png || true
+          grep "test: accounts\|account: \|data store" app.log || true
+          grep -q "test: accounts after add = 3" app.log && grep -q "test: accounts after remove = 2" app.log && echo "accounts ok"
+          cat "$RUNNER_TEMP/twincxt-data/config.json"
 
       # Dark theme, app lock on (PIN 1234; starts locked, a wrong and the right
       # PIN are tried), and a WhatsApp call window opened and closed the way

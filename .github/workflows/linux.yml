@@ -103,6 +103,28 @@ jobs:
           '
           cat "$d/debug.log" || true
 
+      # Three accounts: two WhatsApp ones, each with its own storage, and Telegram
+      # in the shared one. A leftover folder of a removed account must be gone.
+      - name: Start it with three accounts
+        run: |
+          d="$RUNNER_TEMP/twincxt-accounts"; mkdir -p "$d/Partitions/twincxt-agone00"
+          printf '%s' '{"active":"a222222","accounts":[{"id":"a111111","type":"wa","name":"Personal","profile":"persist:twincxt-a111111"},{"id":"a222222","type":"wa","name":"","profile":"persist:twincxt-a222222"},{"id":"tg","type":"tg","name":"","profile":""}]}' > "$d/config.json"
+          export TWINCXT_SMOKE=30 TWINCXT_DEBUG=1 TWINCXT_USERDATA="$d" APPIMAGE_EXTRACT_AND_RUN=1
+          xvfb-run -a -s "-screen 0 1440x900x24" bash -c '
+            "$(ls desktop/dist/Twincxt-*.AppImage)" --no-sandbox > app-accounts.log 2>&1 &
+            sleep 22
+            import -window root linux-accounts.png
+            wait || true
+          '
+          cat "$d/debug.log" || true
+          ls -la "$d/Partitions" || true
+          [ ! -e "$d/Partitions/twincxt-agone00" ] || { echo "the removed account's storage is still there"; exit 1; }
+          node -e '
+            const c = require(process.argv[1]);
+            const ids = c.accounts.map((a) => a.id).join(",");
+            if (ids !== "a111111,a222222,tg" || c.active !== "a222222") { console.log("accounts changed:", ids, c.active); process.exit(1); }
+          ' "$d/config.json"
+
       - name: Checksums
         run: |
           cd desktop/dist
@@ -127,8 +149,10 @@ jobs:
           path: |
             linux-window.png
             linux-locked.png
+            linux-accounts.png
             app.log
             app-locked.log
+            app-accounts.log
           if-no-files-found: ignore
 
       - name: Attach to the release

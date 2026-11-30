@@ -13,9 +13,9 @@ package main
 //     is playing sound).
 //   - Wrong PINs: after 5 in a row, each further try waits 30 s, doubling up
 //     to 5 minutes. The count survives restarts.
-//   - Forgot the PIN: "Forgot PIN?" signs out of WhatsApp and Telegram (their
-//     site data is deleted) and removes the PIN. Whoever holds the phone can
-//     sign back in by scanning the QR codes; nobody else sees the chats.
+//   - Forgot the PIN: "Forgot PIN?" signs out of every account (their site
+//     data is deleted) and removes the PIN. Whoever holds the phone can sign
+//     back in by scanning the QR codes; nobody else sees the chats.
 //
 // This keeps people at your desk out of your chats. It does not encrypt the
 // data on disk.
@@ -104,6 +104,11 @@ func (a *app) lockNow() {
 	debugLog("lock: locked")
 	a.appLocked = true
 	a.helloTried = false
+	// The pages are hidden behind the lock screen: no camera or screen
+	// sharing behind it (a voice call keeps its microphone).
+	for _, s := range a.svcs {
+		a.releaseMedia(s, "video")
+	}
 	a.layout()
 	a.pushState()
 	a.applyStrip()
@@ -303,9 +308,10 @@ func (a *app) onLockMessage(data json.RawMessage) {
 		if !a.appLocked {
 			return
 		}
-		debugLog("lock: forgot PIN, signing out of both services")
-		a.runAction("reset:wa")
-		a.runAction("reset:tg")
+		debugLog("lock: forgot PIN, signing out of every account")
+		for id := range a.svcs {
+			a.runAction("reset:" + id)
+		}
 		a.clearLock()
 		reply(true, "")
 		a.unlockApp()
