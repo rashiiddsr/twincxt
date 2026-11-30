@@ -151,7 +151,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       && ev?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem))
       || CommandLine.arguments.contains("--autostart")
     NSWindow.allowsAutomaticWindowTabbing = false
-    removeStaleStores()
     applyTheme()
     cfg.autostart = autostartEnabled()
     startLock()
@@ -159,6 +158,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     setupNotifications()
     createWindow(show: !(atLogin && cfg.startHidden))
     installKeyMonitor()
+    // Not before WebKit is up: deleting a data store before the first web
+    // view exists crashes WebKit (seen on macOS 26).
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.removeStaleStores() }
 
     updater = Updater(
       current: version,
