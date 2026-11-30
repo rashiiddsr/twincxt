@@ -91,6 +91,7 @@ final class Config {
   var closeAction = "tray"
   var badge = true // unread count on the Dock icon
   var releaseMedia = true // camera, microphone and screen sharing stop when the window is closed
+  var staleStores: [String] = [] // data stores of removed accounts, deleted at the next start
   var downloadDir = "" // "" = the Downloads folder
   var downloadAsk = false // Save panel for every download
   var autoUpdate = true
@@ -224,6 +225,7 @@ final class Config {
     closeAction = str("closeAction", ["tray", "quit"], "tray")
     badge = bool("badge", true)
     releaseMedia = bool("releaseMedia", true)
+    staleStores = (d["staleStores"] as? [Any] ?? []).compactMap { $0 as? String }.filter { UUID(uuidString: $0) != nil }
     downloadDir = d["downloadDir"] as? String ?? ""
     downloadAsk = bool("downloadAsk", false)
     autoUpdate = bool("autoUpdate", true)
@@ -261,6 +263,7 @@ final class Config {
     d["closeAction"] = closeAction
     d["badge"] = badge
     d["releaseMedia"] = releaseMedia
+    d["staleStores"] = staleStores
     d["downloadDir"] = downloadDir
     d["downloadAsk"] = downloadAsk
     d["autoUpdate"] = autoUpdate

@@ -82,6 +82,19 @@ jobs:
           grep -q "test: accounts after add = 3" app.log && grep -q "test: accounts after remove = 2" app.log && echo "accounts ok"
           cat "$RUNNER_TEMP/twincxt-data/config.json"
 
+      # Same data again: a data store the removed account left behind (WebKit
+      # still held it) is deleted at this start.
+      - name: Start it again (left-over data store)
+        run: |
+          app=build/mac/Twincxt.app
+          export TWINCXT_SMOKE=12 TWINCXT_DEBUG=1 TWINCXT_USERDATA="$RUNNER_TEMP/twincxt-data"
+          "$app/Contents/MacOS/Twincxt" > app-again.log 2>&1 || { echo "exit code $?"; tail -n 40 app-again.log; exit 1; }
+          grep "data store\|start " app-again.log || true
+          left=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("staleStores", [])))' "$RUNNER_TEMP/twincxt-data/config.json")
+          echo "data stores still to delete: $left"
+          [ "$left" = "0" ]
+          cat "$RUNNER_TEMP/twincxt-data/config.json"
+
       # Dark theme, app lock on (PIN 1234; starts locked, a wrong and the right
       # PIN are tried), and a WhatsApp call window opened and closed the way
       # its close button would (the call is handed back through "Move here").

@@ -151,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       && ev?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem))
       || CommandLine.arguments.contains("--autostart")
     NSWindow.allowsAutomaticWindowTabbing = false
-    removeUnusedStores()
+    removeStaleStores()
     applyTheme()
     cfg.autostart = autostartEnabled()
     startLock()
@@ -808,14 +808,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
   // Deletes an account's data store from disk. WebKit refuses while a page
   // (or its web process) still uses it, so it is tried again a little later.
+  // When every try fails, it is noted in the config and deleted at the next
+  // start (removeStaleStores), before any page can hold it.
   func removeStore(_ uuid: UUID, _ tries: Int) {
     guard #available(macOS 14.0, *) else { return }
     WKWebsiteDataStore.remove(forIdentifier: uuid) { [weak self] err in
       DispatchQueue.main.async {
-        guard let err = err else { dlog("account: data store \(uuid.uuidString) deleted"); return }
-        dlog("account: deleting data store \(uuid.uuidString) failed: \(err.localizedDescription)")
+        guard let self = self else { return }
+        let key = uuid.uuidString
+        if err == nil {
+          dlog("account: data store \(key) deleted")
+          if self.cfg.staleStores.contains(key) {
+            self.cfg.staleStores.removeAll { $0 == key }
+            self.cfg.save()
+          }
+          return
+        }
+        dlog("account: deleting data store \(key) failed: \(err!.localizedDescription)")
         if tries > 1 {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.removeStore(uuid, tries - 1) }
+          DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.removeStore(uuid, tries - 1) }
+        } else if !self.cfg.staleStores.contains(key) {
+          self.cfg.staleStores.append(key)
+          self.cfg.save()
+          dlog("account: data store \(key) will be deleted at the next start")
         }
       }
     }
@@ -824,16 +839,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   // Deletes the data stores of removed accounts that could not be deleted
   // while Twincxt was running (WebKit's network process still held them).
   // At start no page uses them yet. The data in them was already emptied.
-  func removeUnusedStores() {
-    guard #available(macOS 14.0, *) else { return }
-    let used = Set(cfg.accounts.compactMap { UUID(uuidString: $0.profile) })
-    WKWebsiteDataStore.fetchAllDataStoreIdentifiers { [weak self] ids in
-      DispatchQueue.main.async {
-        for id in ids where !used.contains(id) {
-          dlog("account: removing the unused data store \(id.uuidString)")
-          self?.removeStore(id, 1)
-        }
-      }
+  func removeStaleStores() {
+    let used = Set(cfg.accounts.map { $0.profile })
+    for key in cfg.staleStores where !used.contains(key) {
+      guard let uuid = UUID(uuidString: key) else { continue }
+      dlog("account: deleting the data store \(key) of a removed account")
+      removeStore(uuid, 1)
     }
   }
 
