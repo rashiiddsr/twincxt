@@ -437,6 +437,9 @@ func mainWndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 			pKillTimer.Call(hwnd, returnCallTimer)
 			a.dropClosingPopups("")
 		}
+		if a != nil && wp == testAccountsTimer {
+			a.testAccountsStep()
+		}
 		if a != nil && wp == testClickTimer {
 			pKillTimer.Call(hwnd, testClickTimer)
 			if wa := a.firstOfType("wa"); wa != nil && wa.wv != nil {

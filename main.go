@@ -108,6 +108,10 @@ func main() {
 		return
 	}
 
+	if os.Getenv("TWINCXT_TEST_ACCOUNTS") != "" {
+		pSetTimer.Call(a.hwnd, testAccountsTimer, 10000, 0)
+	}
+
 	if strings.Contains(arg, protocolName+":") {
 		a.activate(arg)
 	}

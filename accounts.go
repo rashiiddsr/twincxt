@@ -194,20 +194,28 @@ func (a *app) removeAccount(id string) {
 	}
 	if !a.profileInUse(s.profile) {
 		if sp := a.spares[s.profile]; sp != nil {
-			sp.wv.Close()
-			sp.wv.Release()
-			pDestroyWindow.Call(sp.hwnd)
 			delete(a.spares, s.profile)
+			a.ui(func() {
+				sp.wv.Close()
+				sp.wv.Release()
+				pDestroyWindow.Call(sp.hwnd)
+			})
 		}
 	}
 	pShowWindow.Call(s.host, SW_HIDE)
+	// The WebView is closed from the message loop, never inside one of its
+	// own callbacks (the sign-out completes in one): releasing it there
+	// freed it under WebView2's feet and crashed Twincxt.
 	finish := func() {
-		if s.wv != nil {
-			s.wv.Close()
-			s.wv.Release()
-			s.wv = nil
-		}
-		pDestroyWindow.Call(s.host)
+		a.ui(func() {
+			if s.wv != nil {
+				s.wv.Close()
+				s.wv.Release()
+				s.wv = nil
+			}
+			pDestroyWindow.Call(s.host)
+			debugLog("account: " + s.id + " closed")
+		})
 	}
 	if s.wv != nil {
 		a.signOut(s, finish)
@@ -220,6 +228,25 @@ func (a *app) removeAccount(id string) {
 	a.applyStrip()
 	a.updateBadge()
 	a.updateTray()
+}
+
+// testAccountsTimer drives the TWINCXT_TEST_ACCOUNTS=1 test hook: a WhatsApp
+// account (with its own profile and call window) is added, then removed
+// again, and the counts are logged.
+const testAccountsTimer = 7
+
+var testAccountsAdded string
+
+func (a *app) testAccountsStep() {
+	if testAccountsAdded == "" {
+		a.addAccount("wa", "Test")
+		testAccountsAdded = a.cfg.Active
+		debugLog("test: accounts after add = " + strconv.Itoa(len(a.cfg.Accounts)))
+		return
+	}
+	pKillTimer.Call(a.hwnd, testAccountsTimer)
+	a.removeAccount(testAccountsAdded)
+	debugLog("test: accounts after remove = " + strconv.Itoa(len(a.cfg.Accounts)))
 }
 
 func (a *app) moveAccount(id string, dir int) {

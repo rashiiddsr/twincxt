@@ -151,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       && ev?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem))
       || CommandLine.arguments.contains("--autostart")
     NSWindow.allowsAutomaticWindowTabbing = false
+    removeUnusedStores()
     applyTheme()
     cfg.autostart = autostartEnabled()
     startLock()
@@ -815,6 +816,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         dlog("account: deleting data store \(uuid.uuidString) failed: \(err.localizedDescription)")
         if tries > 1 {
           DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.removeStore(uuid, tries - 1) }
+        }
+      }
+    }
+  }
+
+  // Deletes the data stores of removed accounts that could not be deleted
+  // while Twincxt was running (WebKit's network process still held them).
+  // At start no page uses them yet. The data in them was already emptied.
+  func removeUnusedStores() {
+    guard #available(macOS 14.0, *) else { return }
+    let used = Set(cfg.accounts.compactMap { UUID(uuidString: $0.profile) })
+    WKWebsiteDataStore.fetchAllDataStoreIdentifiers { [weak self] ids in
+      DispatchQueue.main.async {
+        for id in ids where !used.contains(id) {
+          dlog("account: removing the unused data store \(id.uuidString)")
+          self?.removeStore(id, 1)
         }
       }
     }
