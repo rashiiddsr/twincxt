@@ -347,8 +347,14 @@ function layout() {
     if (onTop) {
       s.leftAt = 0;
       setCold(s, false);
-    } else if (!s.leftAt) {
-      s.leftAt = Date.now();
+      s.view.setVisible(true);
+    } else {
+      if (!s.leftAt) s.leftAt = Date.now();
+      // Covered by the shell, the page would still be drawn every frame.
+      // Hidden it is not drawn, but keeps running at full speed (no
+      // background throttling until it goes cold). A page in a call (sound
+      // or a call window) stays as it is.
+      if (!s.cold) s.view.setVisible(busy(s) || !!s.pairing);
     }
     order.push({ s, onTop });
   }
@@ -376,7 +382,7 @@ function busy(s) {
 
 setInterval(() => {
   for (const s of ordered()) {
-    if (s.leftAt && !s.cold && Date.now() - s.leftAt >= WARM_MS && !busy(s)) setCold(s, true);
+    if (s.leftAt && !s.cold && Date.now() - s.leftAt >= WARM_MS && !busy(s) && !s.pairing) setCold(s, true);
   }
 }, Math.min(60000, WARM_MS / 2));
 
@@ -921,6 +927,12 @@ ipcMain.on('svc-msg', (e, raw) => {
     }
   } else if (m.type === 'notify') {
     notifyMessage(s, String(m.title || ''), String(m.body || ''));
+  } else if (m.type === 'pairing' && !v.popup) {
+    // Signing in (QR code, chats loading): kept visible and never paused, so
+    // the phone does not give up on the link.
+    s.pairing = !!m.on;
+    if (s.pairing) setCold(s, false);
+    layout();
   }
 });
 

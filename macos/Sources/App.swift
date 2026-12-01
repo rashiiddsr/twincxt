@@ -46,7 +46,10 @@ let MOVE_HERE_JS = """
 })()
 """
 
-let BRIDGE_JS = "window.twincxtBridge={postMessage:function(s){window.webkit.messageHandlers.twincxtService.postMessage(String(s));}};"
+// twincxtNoPopout: WhatsApp's "Move to new window" stays off on macOS. In a
+// second WKWebView the call's video stays black (the camera belongs to the
+// main page), so the call is kept in the main window, where it works.
+let BRIDGE_JS = "window.twincxtBridge={postMessage:function(s){window.webkit.messageHandlers.twincxtService.postMessage(String(s));}};window.twincxtNoPopout=true;"
 let HOST_JS = "window.twincxtHost={postMessage:function(s){window.webkit.messageHandlers.twincxt.postMessage(String(s));}};"
 
 // An account's page in the main window.
@@ -56,6 +59,7 @@ final class Service {
   var unread = 0
   var strip: [Int]?
   var ready = false
+  var pairing = false // signing in: the QR code is shown or the chats are loading
   var titleObs: NSKeyValueObservation?
   init(_ acc: Account) { self.acc = acc }
   var id: String { acc.id }
@@ -310,7 +314,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     for s in ordered() {
       guard let v = s.view else { continue }
       if v.frame != content { v.frame = content }
-      if !settingsOpen && !appLocked && s.id == cfg.active { over.append(v) } else { under.append(v) }
+      let onTop = !settingsOpen && !appLocked && s.id == cfg.active
+      if onTop { over.append(v) } else { under.append(v) }
+      // WebKit keeps drawing a page that is only covered by another view, so
+      // every account out of view cost frames. Hidden, it stops drawing (its
+      // scripts, messages and notifications go on). A page using the camera
+      // or microphone, or with a call window, stays as it is.
+      let keep = onTop || s.pairing || hasCallWindow(s) || v.cameraCaptureState != .none || v.microphoneCaptureState != .none
+      if v.isHidden == keep { v.isHidden = !keep }
     }
     let order = under + [shell] + over
     if root.subviews != order { root.subviews = order }
@@ -447,11 +458,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
   // Stops the camera, the microphone and screen sharing (kind "all") or only
   // the camera ("video") in every account page, as if the device had been
   // unplugged. An account with a call window open keeps its call.
+  func hasCallWindow(_ s: Service) -> Bool {
+    popups.contains(where: { $0.svc == s.id && !$0.closing && !$0.destroyed })
+  }
+
   func releaseMedia(_ kind: String, _ why: String) {
     guard cfg.releaseMedia else { return }
     for s in ordered() {
       guard let v = s.view else { continue }
-      if popups.contains(where: { $0.svc == s.id && !$0.closing && !$0.destroyed }) { continue }
+      if hasCallWindow(s) { continue }
       let id = s.id
       v.evaluateJavaScript("window.twincxtReleaseMedia && window.twincxtReleaseMedia(\(json(kind)))") { r, _ in
         if let n = (r as? NSNumber)?.intValue, n > 0 { dlog("media: \(id) stopped \(n) tracks (\(why))") }
@@ -989,6 +1004,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
       }
     case "notify":
       notifyMessage(s, msg["title"] as? String ?? "", msg["body"] as? String ?? "")
+    case "pairing" where !info.popup:
+      // Signing in (QR code, chats loading): kept visible, so WebKit does not
+      // slow the page down and the phone does not give up on the link.
+      s.pairing = (msg["on"] as? NSNumber)?.boolValue ?? false
+      layout()
     default:
       break // popupBlocked, mediaReleased: logged above
     }

@@ -111,7 +111,8 @@ jobs:
           for i in $(seq 1 70); do kill -0 $pid 2>/dev/null || break; sleep 1; done
           kill $pid 2>/dev/null || true
           cat app-dark.log || true
-          grep -q "test: popups open = 1" app-dark.log && grep -q "test: popups after close = 0" app-dark.log && echo "call window ok"
+          # macOS keeps the call in the main window: "Move to new window" opens nothing.
+          grep -q "test: popups open = 0" app-dark.log && echo "call stays in the main window"
           grep -q "smoke: after wrong PIN locked=true fails=1" app-dark.log && grep -q "smoke: after right PIN locked=false fails=0" app-dark.log && echo "app lock ok"
           cat "$data/config.json"
 

@@ -91,6 +91,9 @@ final class Config {
   var closeAction = "tray"
   var badge = true // unread count on the Dock icon
   var releaseMedia = true // camera, microphone and screen sharing stop when the window is closed
+  // A data store was picked anew while reading: saved at once, or the account
+  // would get yet another (empty) store, signed out, at every start.
+  var repaired = false
   var staleStores: [String] = [] // data stores of removed accounts, deleted at the next start
   var downloadDir = "" // "" = the Downloads folder
   var downloadAsk = false // Save panel for every download
@@ -129,6 +132,7 @@ final class Config {
       }
     }
     if !loaded { c.read([:]) } // first start: the defaults, with one WhatsApp and one Telegram
+    if c.repaired { c.save() }
     return c
   }
 
@@ -168,6 +172,7 @@ final class Config {
       var p = o["profile"] as? String ?? ""
       if !p.isEmpty && (UUID(uuidString: p) == nil || profiles.contains(p.lowercased())) {
         p = MULTI_SESSION ? UUID().uuidString : ""
+        repaired = true
       }
       if (p.isEmpty || !MULTI_SESSION) && onDefault.contains(type) {
         // The default store keeps one login per service.
@@ -176,6 +181,7 @@ final class Config {
           continue
         }
         p = UUID().uuidString
+        repaired = true
       }
       if p.isEmpty || !MULTI_SESSION { onDefault.insert(type) }
       if !p.isEmpty { profiles.insert(p.lowercased()) }

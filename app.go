@@ -54,8 +54,9 @@ type service struct {
 	// After warmFor without use, and only when it has no call window open and
 	// plays no audio, it goes "cold": rendering paused and memory trimmed.
 	// It is never unloaded, so it keeps receiving messages and never reloads.
-	leftAt time.Time
-	cold   bool
+	leftAt  time.Time
+	cold    bool
+	pairing bool // signing in: the QR code is shown or the chats are loading
 }
 
 // warmFor is how long a service you switched away from keeps running at full
@@ -325,7 +326,7 @@ func (a *app) sweep() {
 		if s.leftAt.IsZero() || s.cold || s.wv == nil {
 			continue
 		}
-		if time.Since(s.leftAt) >= warmFor && !a.busy(s) {
+		if time.Since(s.leftAt) >= warmFor && !a.busy(s) && !s.pairing {
 			a.setCold(s, true)
 		}
 	}
@@ -1225,6 +1226,7 @@ type serviceMsg struct {
 	G     int    `json:"g"`
 	B     int    `json:"b"`
 	Label string `json:"label"`
+	On    bool   `json:"on"`
 }
 
 func (a *app) onServiceMessage(s *service, raw string) {
@@ -1251,6 +1253,13 @@ func (a *app) onServiceMessage(s *service, raw string) {
 		debugLog(s.id + ": call window kept in main window (last click: " + m.Label + ")")
 	case "mediaReleased":
 		debugLog(s.id + ": camera / microphone turned off")
+	case "pairing":
+		// Signing in (QR code, chats loading): never paused meanwhile.
+		s.pairing = m.On
+		debugLog(s.id + ": signing in = " + strconv.FormatBool(m.On))
+		if m.On {
+			a.setCold(s, false)
+		}
 	}
 }
 

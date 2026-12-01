@@ -177,7 +177,8 @@
       var u = url == null ? '' : String(url);
       var internal = u === '' || u.indexOf('about:') === 0 || u.charAt(0) === '/' ||
         u.indexOf(location.origin) === 0;
-      if (internal && Date.now() > popoutUntil) {
+      // window.twincxtNoPopout (macOS): the call always stays in the main window.
+      if (internal && (Date.now() > popoutUntil || window.twincxtNoPopout)) {
         post({ type: 'popupBlocked', label: lastLabel });
         return null;
       }
@@ -187,6 +188,26 @@
       return w;
     };
   }
+
+  // ---- signing in ------------------------------------------------------------
+  // While the QR code is shown or the chats are loading after linking, the
+  // page must keep running at full speed even when another account is in
+  // view: if it is slowed down then, the phone may give up on the link and
+  // sign the account out again. The host is told when this starts and ends,
+  // and does not hide or pause the page meanwhile.
+  var PAIRING = {
+    wa: '[data-ref], progress',
+    tg: '#auth-qr-form, #auth-phone-number-form, #auth-code-form, .page-signQR, .page-sign, .page-authCode'
+  }[SVC];
+  var pairing = null;
+  function checkPairing() {
+    var on = !!(PAIRING && document.querySelector(PAIRING));
+    if (on === pairing) return;
+    pairing = on;
+    post({ type: 'pairing', on: on });
+  }
+  setInterval(checkPairing, 2000);
+  document.addEventListener('DOMContentLoaded', checkPairing);
 
   // ---- title strip colour --------------------------------------------------
   var last = '';
@@ -207,7 +228,8 @@
     return null;
   }
   function sync() {
-    if (!document.body) return;
+    // Out of sight there is no title strip to colour; skip the layout work.
+    if (!document.body || document.hidden) return;
     var w = window.innerWidth, votes = {}, best = null, n = 0;
     [0.15, 0.4, 0.7, 0.92].forEach(function (f) {
       var c = colorAt(Math.floor(w * f), 1);
@@ -231,6 +253,7 @@
     new MutationObserver(sync).observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] });
     setInterval(sync, 1500);
     window.addEventListener('resize', sync);
+    document.addEventListener('visibilitychange', sync);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
